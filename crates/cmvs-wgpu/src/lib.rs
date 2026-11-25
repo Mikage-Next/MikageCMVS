@@ -1,7 +1,9 @@
 //! GPU execution of validated CMVS draw commands, with lazy logical-frame readback.
 use cmvs_core::{
-    render::raster::CacheKey, render::raster::RgbaImage, render::scene_render::Layer,
-    render::scene_render::RenderFrame, render::scene_render::shader::ShaderBlend,
+    render::raster::{CacheKey, RgbaImage, ScaleFilter},
+    render::scene_render::Layer,
+    render::scene_render::RenderFrame,
+    render::scene_render::shader::ShaderBlend,
     render::scene_render::shader::shader_draw,
 };
 use std::{
@@ -156,9 +158,16 @@ impl Renderer {
                 ..Default::default()
             })
             .await?;
+        let mut required_limits = wgpu::Limits::default();
+        // The scene shader passes only UVs between stages. Some Metal adapters
+        // expose 15 locations, one fewer than the WebGPU default.
+        required_limits.max_inter_stage_shader_variables = required_limits
+            .max_inter_stage_shader_variables
+            .min(adapter.limits().max_inter_stage_shader_variables);
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("CMVS GPU"),
+                required_limits,
                 ..Default::default()
             })
             .await?;
@@ -467,15 +476,15 @@ impl Renderer {
             size: [image.width(), image.height()],
         })
     }
-    /// Scales a decoded movie onto an opaque logical canvas entirely on the GPU.
+    /// Scales an image to fit an opaque canvas entirely on the GPU.
     pub fn render_image(
         &mut self,
         image: &RgbaImage,
         size: [u32; 2],
-        linear: bool,
+        filter: impl Into<ScaleFilter>,
     ) -> Result<GpuFrame> {
         self.frame_start = self.clock;
-        present::scale_image(self, image, size, linear)
+        present::scale_image(self, image, size, filter.into())
     }
     fn compose(
         &mut self,
@@ -732,6 +741,7 @@ mod tests {
                         rect: [0, 0, 3, 1],
                         color: [20, 30, 40],
                         alpha: 255,
+                        screen_mask: None,
                         blend: Blend::Replace,
                     },
                     // The full coverage table must work at a nonzero dynamic offset.
@@ -831,6 +841,7 @@ mod tests {
                         rect: [0, 0, 3, 1],
                         color: [100, 120, 140],
                         alpha: 255,
+                        screen_mask: None,
                         blend: Blend::Replace,
                     },
                     Layer::Fade(&fade),
