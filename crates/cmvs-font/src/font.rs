@@ -14,6 +14,7 @@ use cmvs_core::{
     render::scene::{SceneHost, SceneObject},
 };
 use std::{
+    collections::HashMap,
     error::Error,
     fs::File,
     hash::{Hash, Hasher},
@@ -25,12 +26,12 @@ use std::{
     },
 };
 
-const MAX_FONT: usize = 32 * 1024 * 1024;
+use crate::MAX_FONT_BYTES;
 
 #[derive(Clone)]
 struct CachedGlyphScene {
     fingerprint: u128,
-    objects: Vec<SceneObject>,
+    objects: Arc<[SceneObject]>,
 }
 
 /// Deterministic two-lane 128-bit streaming hasher for visible glyph-scene state.
@@ -99,6 +100,7 @@ pub struct FontRenderer {
     library: Arc<Mutex<FontLibrary>>,
     library_generation: Arc<AtomicU64>,
     cached_generation: u64,
+    raster_scale: f32,
     cache: GlyphCache,
     scene_cache: Option<CachedGlyphScene>,
     scene_used_transient_fallback: bool,
@@ -109,13 +111,17 @@ pub struct FontRenderer {
 }
 
 // ab_glyph expresses PxScale relative to ascent minus descent.
-fn em_scale(font: &FontVec, size: u32) -> Result<PxScale, &'static str> {
+fn em_scale_f32(font: &FontVec, size: f32) -> Result<PxScale, &'static str> {
     let em = font.units_per_em().ok_or("invalid font em size")?;
     let height = font.height_unscaled();
     if !height.is_finite() || height <= 0.0 {
         return Err("invalid font height");
     }
-    Ok(PxScale::from(size as f32 * height / em))
+    Ok(PxScale::from(size * height / em))
+}
+
+fn em_scale(font: &FontVec, size: u32) -> Result<PxScale, &'static str> {
+    em_scale_f32(font, size as f32)
 }
 
 fn be_u16(bytes: &[u8], at: usize) -> Option<u16> {
@@ -242,23 +248,152 @@ fn typographic_vertical_metrics(font: &FontVec) -> Option<(f32, f32)> {
         .map(|(asc, desc)| (f32::from(asc), f32::from(desc)))
 }
 
-fn em_baseline(font: &FontVec, size: u32) -> Result<f32, &'static str> {
+fn em_baseline_f32(font: &FontVec, size: f32) -> Result<f32, &'static str> {
     let (ascent, descent) = typographic_vertical_metrics(font)
         .unwrap_or_else(|| (font.ascent_unscaled(), font.descent_unscaled()));
     let height = ascent - descent;
     if !height.is_finite() || height <= 0.0 {
         return Err("invalid font height");
     }
-    Ok(size as f32 * (ascent / height).clamp(0.0, 1.0))
+    Ok(size * (ascent / height).clamp(0.0, 1.0))
 }
 
-struct PreviewMetrics(Arc<Mutex<FontLibrary>>, TextEncoding);
+fn em_baseline(font: &FontVec, size: u32) -> Result<f32, &'static str> {
+    em_baseline_f32(font, size as f32)
+}
+
+const METRICS_CACHE_CAP: usize = 4096;
+const METRICS_FACE_CAP: usize = 16;
+
+struct FaceMetricsCache {
+    face: Box<[u8]>,
+    /// `(code, size)` -> `(Option<advance_width>, Option<ink_width>)`
+    glyphs: HashMap<(u16, u8), (Option<u32>, Option<u32>)>,
+}
+
+#[derive(Default)]
+struct MetricsCache {
+    generation: u64,
+    total_entries: usize,
+    faces: Vec<FaceMetricsCache>,
+}
+
+impl MetricsCache {
+    /// Advances cache generation monotonically; returns `false` if `generation` is stale.
+    fn sync(&mut self, generation: u64) -> bool {
+        if generation < self.generation {
+            return false;
+        }
+        if generation > self.generation {
+            self.generation = generation;
+            self.total_entries = 0;
+            self.faces.clear();
+        }
+        true
+    }
+
+    fn get(&self, face: &[u8], code: u16, size: u8) -> Option<(Option<u32>, Option<u32>)> {
+        self.faces
+            .iter()
+            .find(|entry| entry.face.as_ref() == face)
+            .and_then(|entry| entry.glyphs.get(&(code, size)).copied())
+    }
+
+    fn insert(&mut self, face: &[u8], code: u16, size: u8, advance: Option<u32>, ink: Option<u32>) {
+        if self.total_entries >= METRICS_CACHE_CAP {
+            self.total_entries = 0;
+            self.faces.clear();
+        }
+        let bucket = if let Some(idx) = self.faces.iter().position(|e| e.face.as_ref() == face) {
+            &mut self.faces[idx]
+        } else {
+            if self.faces.len() >= METRICS_FACE_CAP {
+                self.total_entries = 0;
+                self.faces.clear();
+            }
+            self.faces.push(FaceMetricsCache {
+                face: Box::from(face),
+                glyphs: HashMap::new(),
+            });
+            self.faces.last_mut().expect("pushed face bucket")
+        };
+        let entry = bucket.glyphs.entry((code, size)).or_insert_with(|| {
+            self.total_entries += 1;
+            (None, None)
+        });
+        if let Some(v) = advance {
+            entry.0 = Some(v);
+        }
+        if let Some(v) = ink {
+            entry.1 = Some(v);
+        }
+    }
+}
+
+struct PreviewMetrics {
+    library: Arc<Mutex<FontLibrary>>,
+    library_generation: Arc<AtomicU64>,
+    encoding: TextEncoding,
+    cache: Mutex<MetricsCache>,
+}
 impl PreviewMetrics {
-    fn font(&self, face: &[u8], ch: char) -> Result<Arc<FontVec>, &'static str> {
-        self.0
+    fn new(
+        library: Arc<Mutex<FontLibrary>>,
+        library_generation: Arc<AtomicU64>,
+        encoding: TextEncoding,
+    ) -> Self {
+        let generation = library_generation.load(Ordering::Acquire);
+        Self {
+            library,
+            library_generation,
+            encoding,
+            cache: Mutex::new(MetricsCache {
+                generation,
+                total_entries: 0,
+                faces: Vec::new(),
+            }),
+        }
+    }
+    fn font(&self, face: &[u8], ch: char) -> Result<(Arc<FontVec>, bool), &'static str> {
+        self.library
             .lock()
             .map_err(|_| "font library lock poisoned")
-            .map(|mut library| library.for_character(face, self.1, ch))
+            .map(|mut library| {
+                let (font, _, cacheable) = library.resolve_character(face, self.encoding, ch);
+                (font, cacheable)
+            })
+    }
+    fn cached_advance(&self, face: &[u8], code: u16, size: u8, generation: u64) -> Option<u32> {
+        let mut cache = self.cache.lock().ok()?;
+        if !cache.sync(generation) {
+            return None;
+        }
+        cache.get(face, code, size).and_then(|(adv, _)| adv)
+    }
+    fn cached_ink(&self, face: &[u8], code: u16, size: u8, generation: u64) -> Option<u32> {
+        let mut cache = self.cache.lock().ok()?;
+        if !cache.sync(generation) {
+            return None;
+        }
+        cache.get(face, code, size).and_then(|(_, ink)| ink)
+    }
+    fn store_metric(
+        &self,
+        face: &[u8],
+        code: u16,
+        size: u8,
+        generation: u64,
+        advance: Option<u32>,
+        ink: Option<u32>,
+    ) {
+        if let Ok(mut cache) = self.cache.lock() {
+            if self.library_generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if cache.sync(generation) {
+                cache.insert(face, code, size, advance, ink);
+            }
+        }
     }
 }
 impl std::fmt::Debug for PreviewMetrics {
@@ -274,16 +409,16 @@ impl cmvs_core::render::message::GlyphMetrics for PreviewMetrics {
         // Missing mappings and names outside the game's character set still get
         // a readable label, without exposing a storage handle to the player.
         let name = self
-            .0
+            .library
             .lock()
             .ok()
-            .and_then(|mut library| library.family_name(face, self.1).ok());
+            .and_then(|mut library| library.family_name(face, self.encoding).ok());
         Some(
             name.and_then(|name| {
                 if name.chars().any(|ch| ch as u32 > 0xffff) {
                     return None;
                 }
-                let (bytes, _, bad) = codec(self.1).ok()?.encode(&name);
+                let (bytes, _, bad) = codec(self.encoding).ok()?.encode(&name);
                 (!bad).then(|| bytes.into_owned())
             })
             .unwrap_or_else(|| b"Selected font".to_vec()),
@@ -300,15 +435,24 @@ impl cmvs_core::render::message::GlyphMetrics for PreviewMetrics {
         if !(1..=128).contains(&size) {
             return Err("glyph size outside 1..128 preview range");
         }
-        let ch = character(self.1, code).map_err(|e| e.0)?;
-        let font = self.font(face, ch)?;
+        let generation = self.library_generation.load(Ordering::Acquire);
+        let size_key = size as u8;
+        if let Some(width) = self.cached_advance(face, code, size_key, generation) {
+            return Ok(width);
+        }
+        let ch = character(self.encoding, code).map_err(|e| e.0)?;
+        let (font, cacheable) = self.font(face, ch)?;
         let advance = font
             .as_scaled(em_scale(&font, size)?)
             .h_advance(font.glyph_id(ch));
         if !advance.is_finite() || advance < 0.0 || advance > u16::MAX as f32 {
             return Err("invalid proportional font advance");
         }
-        Ok(advance.round() as u32)
+        let width = advance.round() as u32;
+        if cacheable {
+            self.store_metric(face, code, size_key, generation, Some(width), None);
+        }
+        Ok(width)
     }
     fn styled_ink_width(
         &self,
@@ -328,13 +472,21 @@ impl cmvs_core::render::message::GlyphMetrics for PreviewMetrics {
         if !(1..=128).contains(&size) {
             return Err("glyph size outside 1..128 preview range");
         }
-        let ch = character(self.1, code).map_err(|e| e.0)?;
-        let font = self.font(face, ch)?;
+        let generation = self.library_generation.load(Ordering::Acquire);
+        let size_key = size as u8;
+        if let Some(width) = self.cached_ink(face, code, size_key, generation) {
+            return Ok(width);
+        }
+        let ch = character(self.encoding, code).map_err(|e| e.0)?;
+        let (font, cacheable) = self.font(face, ch)?;
         let id = font.glyph_id(ch);
         let scale = em_scale(&font, size)?;
         let Some(outline) = font.outline_glyph(id.with_scale_and_position(scale, point(0.0, 0.0)))
         else {
             return if ch.is_whitespace() {
+                if cacheable {
+                    self.store_metric(face, code, size_key, generation, None, Some(0));
+                }
                 Ok(0)
             } else {
                 Err("selected font lacks a supported outline")
@@ -344,11 +496,15 @@ impl cmvs_core::render::message::GlyphMetrics for PreviewMetrics {
         if !bounds.min.x.is_finite() || !bounds.max.x.is_finite() {
             return Err("nonfinite font metrics");
         }
-        let left = bounds.min.x.max(0.0);
-        let width = (bounds.max.x - bounds.min.x)
-            .max(0.0)
-            .min((size as f32 - left).max(0.0));
-        Ok((left + width) as u32)
+        let width = if bounds.max.x > bounds.min.x {
+            bounds.max.x.clamp(0.0, size as f32) as u32
+        } else {
+            0
+        };
+        if cacheable {
+            self.store_metric(face, code, size_key, generation, None, Some(width));
+        }
+        Ok(width)
     }
 }
 
@@ -412,9 +568,18 @@ fn revise_alpha(alpha: u8) -> u8 {
 /// Preview weight synthesis: extend ink by one pixel to the right before painting
 /// gradients and outlines. This is not GDI's weight-600 rasterizer.
 fn embolden(mask: &mut [u8], side: usize) {
+    embolden_by(mask, side, 1);
+}
+
+fn embolden_by(mask: &mut [u8], side: usize, width: usize) {
     for row in mask.chunks_exact_mut(side) {
         for x in (1..side).rev() {
-            row[x] = row[x].max(row[x - 1]);
+            let start = x.saturating_sub(width);
+            let mut max_v = row[x];
+            for &v in &row[start..x] {
+                max_v = max_v.max(v);
+            }
+            row[x] = max_v;
         }
     }
 }
@@ -422,8 +587,12 @@ fn embolden(mask: &mut [u8], side: usize) {
 /// 0x140059d20: signed 10-bit fixed-point color steps over the glyph's size.
 /// Mode 1 is vertical, 2 horizontal, 3 diagonal (halve each axis step separately).
 /// The final row/column stops one step before the second endpoint.
+#[inline(always)]
 fn gradient_color(colors: [u32; 2], mode: u32, size: usize, x: usize, y: usize) -> [u8; 3] {
     let first = rgb(colors[0]);
+    if !matches!(mode, 1..=3) || colors[0] == colors[1] {
+        return first;
+    }
     let last = rgb(colors[1]);
     std::array::from_fn(|c| {
         let base = i32::from(first[c]) << 10;
@@ -436,6 +605,109 @@ fn gradient_color(colors: [u32; 2], mode: u32, size: usize, x: usize, y: usize) 
         };
         ((base + offset) >> 10) as u8
     })
+}
+
+/// Composite one straight-alpha foreground/outline pixel pair, bit-identical to the
+/// general formula while skipping divisions on empty, opaque, and pure-outline pixels.
+#[inline(always)]
+fn composite_glyph_pixel(fg: [u8; 3], bg: [u8; 3], a: u8, b: u8) -> [u8; 4] {
+    if a == 255 {
+        return [fg[0], fg[1], fg[2], 255];
+    }
+    if a == 0 {
+        return if b == 0 {
+            [0, 0, 0, 0]
+        } else {
+            [bg[0], bg[1], bg[2], b]
+        };
+    }
+    let a32 = u32::from(a);
+    if b == 0 {
+        return [fg[0], fg[1], fg[2], a];
+    }
+    let behind = (u32::from(b) * (255 - a32) + 127) / 255;
+    let alpha = a32 + behind;
+    if behind == 0 {
+        return [fg[0], fg[1], fg[2], a];
+    }
+    let half = alpha / 2;
+    [
+        ((u32::from(fg[0]) * a32 + u32::from(bg[0]) * behind + half) / alpha) as u8,
+        ((u32::from(fg[1]) * a32 + u32::from(bg[1]) * behind + half) / alpha) as u8,
+        ((u32::from(fg[2]) * a32 + u32::from(bg[2]) * behind + half) / alpha) as u8,
+        alpha as u8,
+    ]
+}
+
+struct GlyphStyle {
+    colors: [u32; 2],
+    gradient: u32,
+    bg: [u8; 3],
+}
+
+/// Composite a mask + dilation pair into RGBA using a precomputed 1D coordinate map.
+fn composite_glyph_grid(
+    mask: &[u8],
+    dilation: &[u8],
+    side: usize,
+    logical_size: usize,
+    coord_map: &[usize],
+    style: GlyphStyle,
+) -> Vec<u8> {
+    let GlyphStyle {
+        colors,
+        gradient,
+        bg,
+    } = style;
+    let mut pixels = vec![0u8; mask.len() * 4];
+    let solid = !matches!(gradient, 1..=3) || colors[0] == colors[1];
+    let solid_fg = rgb(colors[0]);
+    let horiz_fg: Vec<[u8; 3]> = if !solid && gradient == 2 {
+        coord_map
+            .iter()
+            .map(|&gx| gradient_color(colors, 2, logical_size, gx, 0))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    for (row_idx, &gy) in coord_map.iter().enumerate() {
+        let row_start = row_idx * side;
+        let m_row = &mask[row_start..row_start + side];
+        let d_row = &dilation[row_start..row_start + side];
+        let out_row = &mut pixels[row_start * 4..(row_start + side) * 4];
+        let out_px = out_row.as_chunks_mut::<4>().0;
+
+        if solid || gradient == 1 {
+            let fg = if solid {
+                solid_fg
+            } else {
+                gradient_color(colors, 1, logical_size, 0, gy)
+            };
+            for ((dst, &a), &b) in out_px.iter_mut().zip(m_row).zip(d_row) {
+                if (a | b) == 0 {
+                    continue;
+                }
+                *dst = composite_glyph_pixel(fg, bg, a, b);
+            }
+        } else if gradient == 2 {
+            for (((dst, &a), &b), &fg) in out_px.iter_mut().zip(m_row).zip(d_row).zip(&horiz_fg) {
+                if (a | b) == 0 {
+                    continue;
+                }
+                *dst = composite_glyph_pixel(fg, bg, a, b);
+            }
+        } else {
+            for (((dst, &a), &b), &gx) in out_px.iter_mut().zip(m_row).zip(d_row).zip(coord_map) {
+                if (a | b) == 0 {
+                    continue;
+                }
+                let fg = gradient_color(colors, gradient, logical_size, gx, gy);
+                *dst = composite_glyph_pixel(fg, bg, a, b);
+            }
+        }
+    }
+    pixels
 }
 
 /// Straight-alpha foreground over a dilation outline. Glyph shapes/baselines and
@@ -462,39 +734,152 @@ fn paint(
             dilation[y * side + 1..(y + 1) * side].copy_from_slice(&mask[row..row + side - 1]);
         }
     } else if radius != 0 {
+        // Separable 1D horizontal + vertical max dilation is bit-identical to square max.
+        let mut horiz = vec![0u8; mask.len()];
         for y in 0..side {
-            for x in 0..side {
-                let value = mask[y * side + x];
-                for yy in y.saturating_sub(radius)..=(y + radius).min(side - 1) {
-                    for xx in x.saturating_sub(radius)..=(x + radius).min(side - 1) {
-                        dilation[yy * side + xx] = dilation[yy * side + xx].max(value);
-                    }
+            let row = &mask[y * side..(y + 1) * side];
+            let dst = &mut horiz[y * side..(y + 1) * side];
+            for (x, slot) in dst.iter_mut().enumerate() {
+                let lo = x.saturating_sub(radius);
+                let hi = (x + radius).min(side - 1);
+                let mut best = 0u8;
+                for &v in &row[lo..=hi] {
+                    best = best.max(v);
+                }
+                *slot = best;
+            }
+        }
+        for y in 0..side {
+            let lo = y.saturating_sub(radius);
+            let hi = (y + radius).min(side - 1);
+            let dst = &mut dilation[y * side..(y + 1) * side];
+            dst.copy_from_slice(&horiz[lo * side..(lo + 1) * side]);
+            for yy in (lo + 1)..=hi {
+                let src = &horiz[yy * side..(yy + 1) * side];
+                for (d, &s) in dst.iter_mut().zip(src) {
+                    *d = (*d).max(s);
                 }
             }
         }
     }
     let size = side - 4;
     let bg = rgb(outline[1]);
-    let mut pixels = Vec::with_capacity(mask.len() * 4);
-    for (index, (a, b)) in mask.iter().zip(dilation).enumerate() {
-        // The mask has two padding pixels on every side. Clamp any overhanging
-        // ab_glyph bearings to the nominal GDI color grid.
-        let x = (index % side).saturating_sub(2).min(size - 1);
-        let y = (index / side).saturating_sub(2).min(size - 1);
-        let fg = gradient_color(colors, gradient, size, x, y);
-        let a = u32::from(*a);
-        let b = u32::from(b);
-        let behind = (b * (255 - a) + 127) / 255;
-        let alpha = a + behind;
-        for c in 0..3 {
-            pixels.push(
-                (u32::from(fg[c]) * a + u32::from(bg[c]) * behind + alpha / 2)
-                    .checked_div(alpha)
-                    .unwrap_or(0) as u8,
-            );
+    // The mask has two padding pixels on every side. Clamp any overhanging
+    // ab_glyph bearings to the nominal GDI color grid.
+    let coord_map: Vec<usize> = (0..side)
+        .map(|i| i.saturating_sub(2).min(size - 1))
+        .collect();
+    let pixels = composite_glyph_grid(
+        mask,
+        &dilation,
+        side,
+        size,
+        &coord_map,
+        GlyphStyle {
+            colors,
+            gradient,
+            bg,
+        },
+    );
+    RgbaImage::new(side as u32, side as u32, pixels)
+}
+
+/// High-DPI variant of [`paint`]: scales outline radius with circular dilation and maps
+/// gradient coordinates back to the logical glyph grid.
+fn paint_scaled(
+    mask: &[u8],
+    side: usize,
+    logical_size: usize,
+    exact_scale: f32,
+    colors: [u32; 2],
+    gradient: u32,
+    outline: [u32; 2],
+) -> Result<RgbaImage, FormatError> {
+    let radius = match outline[0] {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => return Err(FormatError("unsupported glyph outline mode")),
+    };
+    let mut dilation = vec![0u8; mask.len()];
+    if radius != 0 {
+        let r_f = radius as f32 * exact_scale;
+        let r_ceil = r_f.ceil() as usize;
+        let r2 = (r_f + 0.35) * (r_f + 0.35);
+        // Exact horizontal half-span for each vertical distance `dy in 0..=r_ceil`.
+        let mut max_r = 0usize;
+        let half_spans: Vec<Option<usize>> = (0..=r_ceil)
+            .map(|ady| {
+                let dy = ady as f32;
+                if dy * dy > r2 {
+                    return None;
+                }
+                let mut max_dx = 0usize;
+                for dx in 1..=r_ceil {
+                    let df = dx as f32;
+                    if df * df + dy * dy <= r2 {
+                        max_dx = dx;
+                    }
+                }
+                max_r = max_r.max(max_dx);
+                Some(max_dx)
+            })
+            .collect();
+        // Reuse a tiny `(max_r + 1) * side` L1-resident ring to compute exact 1D
+        // horizontal max dilation `h[k][x] = max_{dx in -k..=k} m_row[x + dx]` via
+        // contiguous vectorizable slice passes, then scatter row-wise into `dilation`.
+        let mut horiz = vec![0u8; (max_r + 1) * side];
+        for y in 0..side {
+            let m_row = &mask[y * side..(y + 1) * side];
+            if !m_row.iter().any(|&v| v != 0) {
+                continue;
+            }
+            horiz[..side].copy_from_slice(m_row);
+            for k in 1..=max_r {
+                let (prev_all, rest) = horiz.split_at_mut(k * side);
+                let prev = &prev_all[(k - 1) * side..k * side];
+                let cur = &mut rest[..side];
+                cur.copy_from_slice(prev);
+                if k < side {
+                    for (dst, &src) in cur[k..].iter_mut().zip(&m_row[..side - k]) {
+                        *dst = (*dst).max(src);
+                    }
+                    for (dst, &src) in cur[..side - k].iter_mut().zip(&m_row[k..]) {
+                        *dst = (*dst).max(src);
+                    }
+                }
+            }
+            let yy_lo = y.saturating_sub(r_ceil);
+            let yy_hi = (y + r_ceil).min(side - 1);
+            for yy in yy_lo..=yy_hi {
+                let Some(max_dx) = half_spans[yy.abs_diff(y)] else {
+                    continue;
+                };
+                let src_h = &horiz[max_dx * side..(max_dx + 1) * side];
+                let d_row = &mut dilation[yy * side..(yy + 1) * side];
+                for (d, &s) in d_row.iter_mut().zip(src_h) {
+                    *d = (*d).max(s);
+                }
+            }
         }
-        pixels.push(alpha as u8);
     }
+    let pad = 2.0 * exact_scale;
+    let bg = rgb(outline[1]);
+    let coord_map: Vec<usize> = (0..side)
+        .map(|i| (((i as f32 - pad) / exact_scale).floor().max(0.0) as usize).min(logical_size - 1))
+        .collect();
+    let pixels = composite_glyph_grid(
+        mask,
+        &dilation,
+        side,
+        logical_size,
+        &coord_map,
+        GlyphStyle {
+            colors,
+            gradient,
+            bg,
+        },
+    );
     RgbaImage::new(side as u32, side as u32, pixels)
 }
 
@@ -502,22 +887,24 @@ impl FontRenderer {
     pub fn read(path: &Path, face: u32) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let mut bytes = Vec::new();
         File::open(path)?
-            .take(MAX_FONT as u64 + 1)
+            .take(MAX_FONT_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         Ok(Self::from_bytes(bytes, face)?)
     }
     pub fn from_bytes(bytes: Vec<u8>, face: u32) -> Result<Self, FormatError> {
-        if bytes.len() > MAX_FONT {
-            return Err(FormatError("font exceeds 32 MiB research limit"));
+        if bytes.len() > MAX_FONT_BYTES {
+            return Err(FormatError("font exceeds 256 MiB limit"));
         }
         let font = FontVec::try_from_vec_and_index(bytes, face)
             .map_err(|_| FormatError("invalid OpenType font or collection face index"))?;
+        let (cap, bytes) = Self::cache_limits(1.0);
         Ok(Self {
             encoding: TextEncoding::default(),
             library: Arc::new(Mutex::new(FontLibrary::new(Arc::new(font)))),
             library_generation: Arc::new(AtomicU64::new(0)),
             cached_generation: 0,
-            cache: GlyphCache::default(),
+            raster_scale: 1.0,
+            cache: GlyphCache::with_limits(cap, bytes),
             scene_cache: None,
             scene_used_transient_fallback: false,
             #[cfg(test)]
@@ -528,8 +915,8 @@ impl FontRenderer {
     }
     /// Adds a font for characters the selected face and the default font lack.
     pub fn add_fallback(&self, bytes: Vec<u8>, face: u32) -> Result<(), FormatError> {
-        if bytes.len() > MAX_FONT {
-            return Err(FormatError("font exceeds 32 MiB research limit"));
+        if bytes.len() > MAX_FONT_BYTES {
+            return Err(FormatError("font exceeds 256 MiB limit"));
         }
         let font = FontVec::try_from_vec_and_index(bytes, face)
             .map_err(|_| FormatError("invalid OpenType font or collection face index"))?;
@@ -537,17 +924,31 @@ impl FontRenderer {
             .lock()
             .map_err(|_| FormatError("font library lock poisoned"))?
             .add_fallback(Arc::new(font));
-        self.library_generation.fetch_add(1, Ordering::Relaxed);
+        self.library_generation.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+    /// Cache entry and byte limits scaled to the current rasterization density.
+    /// Keeps the historical 512-entry / 9 MiB budget at 1x while scaling capacity
+    /// and memory for high-DPI (`> 1x`) rendering where each glyph uses `scale^2` bytes.
+    fn cache_limits(scale: f32) -> (usize, usize) {
+        if scale <= 1.0 {
+            (512, 9 * 1024 * 1024)
+        } else {
+            let byte_limit =
+                ((9.0 * 1024.0 * 1024.0) * scale * scale).min(36.0 * 1024.0 * 1024.0) as usize;
+            (1024, byte_limit)
+        }
     }
     /// Uses `library` (sharing its explicit default font) for every face.
     pub fn with_library(library: FontLibrary) -> Self {
+        let (cap, bytes) = Self::cache_limits(1.0);
         Self {
             encoding: TextEncoding::default(),
             library: Arc::new(Mutex::new(library)),
             library_generation: Arc::new(AtomicU64::new(0)),
             cached_generation: 0,
-            cache: GlyphCache::default(),
+            raster_scale: 1.0,
+            cache: GlyphCache::with_limits(cap, bytes),
             scene_cache: None,
             scene_used_transient_fallback: false,
             #[cfg(test)]
@@ -562,23 +963,48 @@ impl FontRenderer {
     /// discards cached glyph images; existing metrics retain their encoding.
     pub fn with_text_encoding(mut self, encoding: TextEncoding) -> Self {
         self.encoding = encoding;
-        self.cached_generation = self.library_generation.load(Ordering::Relaxed);
-        self.cache = GlyphCache::default();
+        self.cached_generation = self.library_generation.load(Ordering::Acquire);
+        let (cap, bytes) = Self::cache_limits(self.raster_scale);
+        self.cache = GlyphCache::with_limits(cap, bytes);
         self.scene_cache = None;
         self
     }
+    /// Sets the vector glyph rasterization density (clamped to `1.0..=4.0`, quantized
+    /// to quarter-steps) for high-resolution GPU compositing. Layout metrics remain at 1x.
+    pub fn set_raster_scale(&mut self, scale: f32) {
+        let clamped = if scale.is_finite() {
+            scale.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        let quantized = (clamped * 4.0).round() / 4.0;
+        if quantized.to_bits() != self.raster_scale.to_bits() {
+            self.raster_scale = quantized;
+            let (cap, bytes) = Self::cache_limits(quantized);
+            self.cache.set_limits(cap, bytes);
+            self.scene_cache = None;
+        }
+    }
+    pub fn raster_scale(&self) -> f32 {
+        self.raster_scale
+    }
     fn sync_library_generation(&mut self) {
-        let generation = self.library_generation.load(Ordering::Relaxed);
+        let generation = self.library_generation.load(Ordering::Acquire);
         if self.cached_generation != generation {
             self.cached_generation = generation;
-            self.cache = GlyphCache::default();
+            let (cap, bytes) = Self::cache_limits(self.raster_scale);
+            self.cache = GlyphCache::with_limits(cap, bytes);
             self.scene_cache = None;
         }
     }
     /// Matches this renderer's fonts; OpenType ink bounds replace GDI's
     /// device metrics. Whitespace deterministically has zero ink extent.
     pub fn metrics(&self) -> Box<dyn cmvs_core::render::message::GlyphMetrics> {
-        Box::new(PreviewMetrics(Arc::clone(&self.library), self.encoding))
+        Box::new(PreviewMetrics::new(
+            Arc::clone(&self.library),
+            Arc::clone(&self.library_generation),
+            self.encoding,
+        ))
     }
     /// Whether a face in the game encoding resolves to a font (startup check).
     pub fn has_face(&self, face: &[u8]) -> bool {
@@ -591,7 +1017,7 @@ impl FontRenderer {
             .lock()
             .map_err(|_| FormatError("font library lock poisoned"))?
             .set_user_directory(directory);
-        self.library_generation.fetch_add(1, Ordering::Relaxed);
+        self.library_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
     pub fn family_name(&self, face: &[u8]) -> Result<String, FormatError> {
@@ -612,7 +1038,7 @@ impl FontRenderer {
             .lock()
             .map_err(|_| FormatError("font library lock poisoned"))?
             .bind_face_reference(key, name, source);
-        self.library_generation.fetch_add(1, Ordering::Relaxed);
+        self.library_generation.fetch_add(1, Ordering::Release);
         Ok(())
     }
     pub fn select_unicode_face(&self, name: &str) -> Result<Vec<u8>, FormatError> {
@@ -622,7 +1048,7 @@ impl FontRenderer {
             .map_err(|_| FormatError("font library lock poisoned"))?;
         let face = library.register_unicode(name)?;
         library.face(&face, self.encoding)?;
-        self.library_generation.fetch_add(1, Ordering::Relaxed);
+        self.library_generation.fetch_add(1, Ordering::Release);
         Ok(face)
     }
     pub fn import_font(
@@ -632,7 +1058,7 @@ impl FontRenderer {
     ) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
         let mut bytes = Vec::new();
         File::open(path)?
-            .take(MAX_FONT as u64 + 1)
+            .take(MAX_FONT_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         // An imported font is named in the game's face field only when it fits there.
         let encoder = codec(self.encoding)?;
@@ -665,13 +1091,14 @@ impl FontRenderer {
         } else {
             key
         };
-        self.library_generation.fetch_add(1, Ordering::Relaxed);
+        self.library_generation.fetch_add(1, Ordering::Release);
         Ok(out)
     }
     fn glyph(
         &mut self,
         glyph: &RecordedGlyph,
         external: Option<&GlyphMask>,
+        raster_scale: f32,
     ) -> Result<RgbaImage, FormatError> {
         self.sync_library_generation();
         if !(1..=128).contains(&glyph.size) {
@@ -683,6 +1110,12 @@ impl FontRenderer {
         if glyph.outline[0] > 2 {
             return Err(FormatError("unsupported glyph outline mode"));
         }
+        let scale = if external.is_some() || raster_scale <= 1.0 {
+            1.0
+        } else {
+            raster_scale
+        };
+        let scale_key = (scale * 100.0).round() as u32;
         let key = [
             u32::from(glyph.code),
             glyph.size,
@@ -693,6 +1126,7 @@ impl FontRenderer {
             glyph.outline[1],
             u32::from(glyph.bold),
             u32::from(glyph.revision_alpha),
+            scale_key,
         ];
         let key = (
             glyph.face.clone(),
@@ -703,35 +1137,111 @@ impl FontRenderer {
             return Ok(image.clone());
         }
         let size = glyph.size as usize;
-        let side = size + 4;
-        let mut mask = vec![0u8; side * side];
-        let cacheable = if let Some(external) = external {
-            let coverage = external.coverage();
-            if coverage.len() != size * size {
-                return Err(FormatError("bitmap glyph coverage does not match its size"));
-            }
-            for (y, row) in coverage.chunks_exact(size).enumerate() {
-                let start = (y + 2) * side + 2;
-                mask[start..start + size].copy_from_slice(row);
-            }
-            true
+        let logical_side = size + 4;
+        let (image, cacheable) = if scale > 1.0 {
+            let side = ((logical_side as f32) * scale).round() as usize;
+            let exact_scale = side as f32 / logical_side as f32;
+            let mut mask = vec![0u8; side * side];
+            let cacheable = self.outline_mask_scaled(glyph, side, exact_scale, &mut mask)?;
+            let image = paint_scaled(
+                &mask,
+                side,
+                size,
+                exact_scale,
+                glyph.colors,
+                glyph.gradient,
+                glyph.outline,
+            )?;
+            (image, cacheable)
         } else {
-            self.outline_mask(glyph, side, &mut mask)?
+            let side = logical_side;
+            let mut mask = vec![0u8; side * side];
+            let cacheable = if let Some(external) = external {
+                let coverage = external.coverage();
+                if coverage.len() != size * size {
+                    return Err(FormatError("bitmap glyph coverage does not match its size"));
+                }
+                for (y, row) in coverage.chunks_exact(size).enumerate() {
+                    let start = (y + 2) * side + 2;
+                    mask[start..start + size].copy_from_slice(row);
+                }
+                true
+            } else {
+                self.outline_mask(glyph, side, &mut mask)?
+            };
+            let image = paint(
+                &mask,
+                side,
+                glyph.colors,
+                glyph.gradient,
+                glyph.outline,
+                external.is_some(),
+            )?;
+            (image, cacheable)
         };
-        let image = paint(
-            &mask,
-            side,
-            glyph.colors,
-            glyph.gradient,
-            glyph.outline,
-            external.is_some(),
-        )?;
         if cacheable {
             self.cache.insert(key, image.clone());
         } else {
             self.scene_used_transient_fallback = true;
         }
         Ok(image)
+    }
+
+    fn outline_mask_scaled(
+        &self,
+        glyph: &RecordedGlyph,
+        side: usize,
+        exact_scale: f32,
+        mask: &mut [u8],
+    ) -> Result<bool, FormatError> {
+        let ch = character(self.encoding, glyph.code)?;
+        let (font, primary, cacheable) = self
+            .library
+            .lock()
+            .map_err(|_| FormatError("font library lock poisoned"))?
+            .resolve_character(&glyph.face, self.encoding, ch);
+        let id = font.glyph_id(ch);
+        let size_px = glyph.size as f32 * exact_scale;
+        let pad = 2.0 * exact_scale;
+        let scale = em_scale_f32(&font, size_px).map_err(FormatError)?;
+        let baseline = em_baseline_f32(&primary, size_px)
+            .or_else(|_| em_baseline_f32(&font, size_px))
+            .map_err(FormatError)?;
+        if let Some(outline) =
+            font.outline_glyph(id.with_scale_and_position(scale, point(pad, pad + baseline)))
+        {
+            let bounds = outline.px_bounds();
+            let cap = size_px * 4.0 + 16.0 * exact_scale;
+            if ![bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y]
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= cap)
+            {
+                return Err(FormatError("glyph outline exceeds preview bounds"));
+            }
+            let min_x = bounds.min.x.floor() as i32;
+            let min_y = bounds.min.y.floor() as i32;
+            outline.draw(|x, y, coverage| {
+                let x = x as i32 + min_x;
+                let y = y as i32 + min_y;
+                if x >= 0 && y >= 0 && x < side as i32 && y < side as i32 {
+                    mask[y as usize * side + x as usize] =
+                        (coverage * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            });
+        } else if !ch.is_whitespace() {
+            return Err(FormatError(
+                "selected font lacks a supported outline for a character",
+            ));
+        }
+        if glyph.revision_alpha {
+            for alpha in mask.iter_mut() {
+                *alpha = revise_alpha(*alpha);
+            }
+        }
+        if glyph.bold {
+            embolden_by(mask, side, exact_scale.round().max(1.0) as usize);
+        }
+        Ok(cacheable)
     }
 
     fn outline_mask(
@@ -794,9 +1304,13 @@ impl FontRenderer {
         cameras: &CameraHost,
         messages: &MessageHost,
     ) -> Result<RgbaImage, FormatError> {
-        self.compose(scene, cameras, messages)?
-            .prepare()?
-            .render_cpu()
+        let saved = self.raster_scale;
+        self.set_raster_scale(1.0);
+        let result = self
+            .compose(scene, cameras, messages)
+            .and_then(|c| c.prepare()?.render_cpu());
+        self.set_raster_scale(saved);
+        result
     }
 
     /// Combine scene state, rasterized glyphs and visible message windows.
@@ -811,17 +1325,15 @@ impl FontRenderer {
             scene,
             cameras,
             messages,
-            glyphs: self.prepare_objects(messages)?,
+            glyphs: self.prepare_objects_shared(messages)?,
         })
     }
 
-    /// Builds glyph objects without compositing a frame.
-    /// Visible message windows must also be passed to the shared scene queue.
-    /// Prefer [`Self::compose`] when preparing a complete game scene.
-    pub fn prepare_objects(
+    /// Builds shared glyph objects without cloning cached `SceneObject` entries on hit or miss.
+    pub fn prepare_objects_shared(
         &mut self,
         messages: &MessageHost,
-    ) -> Result<Vec<SceneObject>, FormatError> {
+    ) -> Result<Arc<[SceneObject]>, FormatError> {
         self.sync_library_generation();
         let fingerprint = self.glyph_scene_fingerprint(messages);
         if let (Some(fp), Some(cached)) = (fingerprint, self.scene_cache.as_ref())
@@ -831,30 +1343,44 @@ impl FontRenderer {
             {
                 self.scene_cache_hits += 1;
             }
-            return Ok(cached.objects.clone());
+            return Ok(Arc::clone(&cached.objects));
         }
         #[cfg(test)]
         {
             self.glyph_build_calls += 1;
         }
         self.scene_used_transient_fallback = false;
-        let objects = messages.build_glyph_objects(self)?;
+        let objects: Arc<[SceneObject]> = Arc::from(messages.build_glyph_objects(self)?);
         if let Some(fingerprint) = fingerprint
             && !self.scene_used_transient_fallback
         {
             self.scene_cache = Some(CachedGlyphScene {
                 fingerprint,
-                objects: objects.clone(),
+                objects: Arc::clone(&objects),
             });
         }
         Ok(objects)
     }
 
+    /// Builds glyph objects without compositing a frame.
+    /// Visible message windows must also be passed to the shared scene queue.
+    /// Prefer [`Self::compose`] when preparing a complete game scene.
+    pub fn prepare_objects(
+        &mut self,
+        messages: &MessageHost,
+    ) -> Result<Vec<SceneObject>, FormatError> {
+        Ok(self.prepare_objects_shared(messages)?.to_vec())
+    }
+
     fn glyph_scene_fingerprint(&self, messages: &MessageHost) -> Option<u128> {
         let mut h = GlyphSceneHasher::new();
+        let is_cvns = messages.cvns().is_some();
+        let effective_scale = if is_cvns { 1.0f32 } else { self.raster_scale };
         (
             self.encoding,
-            self.library_generation.load(Ordering::Relaxed),
+            self.library_generation.load(Ordering::Acquire),
+            effective_scale.to_bits(),
+            is_cvns,
             messages.screen_size(),
             messages.allows_logical_text_scale(),
         )
@@ -961,7 +1487,15 @@ impl FontRenderer {
 
 impl GlyphRasterizer for FontRenderer {
     fn rasterize_glyph(&mut self, glyph: &RecordedGlyph) -> Result<RgbaImage, FormatError> {
-        self.glyph(glyph, None)
+        let scale = self.raster_scale;
+        self.glyph(glyph, None, scale)
+    }
+
+    fn rasterize_glyph_unscaled(
+        &mut self,
+        glyph: &RecordedGlyph,
+    ) -> Result<RgbaImage, FormatError> {
+        self.glyph(glyph, None, 1.0)
     }
 
     fn rasterize_bitmap_glyph(
@@ -969,7 +1503,7 @@ impl GlyphRasterizer for FontRenderer {
         glyph: &RecordedGlyph,
         mask: &GlyphMask,
     ) -> Result<RgbaImage, FormatError> {
-        self.glyph(glyph, Some(mask))
+        self.glyph(glyph, Some(mask), 1.0)
     }
 }
 
@@ -990,7 +1524,11 @@ mod tests {
         drop(library);
         let library = shared;
         use cmvs_core::render::message::GlyphMetrics;
-        let metrics = PreviewMetrics(library.clone(), TextEncoding::Gbk);
+        let metrics = PreviewMetrics::new(
+            library.clone(),
+            Arc::clone(&default.library_generation),
+            TextEncoding::Gbk,
+        );
         assert_eq!(
             metrics.display_face_name(&handle).unwrap(),
             b"Noto Sans CJK JP"
@@ -1004,7 +1542,11 @@ mod tests {
             b"Selected font"
         );
         assert!(metrics.display_face_name(b"SimHei").is_none());
-        let utf8 = PreviewMetrics(library, TextEncoding::Utf8);
+        let utf8 = PreviewMetrics::new(
+            library,
+            Arc::clone(&default.library_generation),
+            TextEncoding::Utf8,
+        );
         assert_eq!(utf8.display_face_name(&chinese).unwrap(), "黑体".as_bytes());
     }
 
@@ -1149,6 +1691,25 @@ mod tests {
         embolden(&mut mask, 3);
         assert_eq!(mask, [0, 180, 180, 0, 0, 0, 0, 0, 0]);
     }
+
+    #[test]
+    fn scaled_paint_expands_outline_circularly_without_corner_artifacts() {
+        let side = 20usize;
+        let mut mask = vec![0u8; side * side];
+        mask[10 * side + 10] = 255;
+        let image = paint_scaled(&mask, side, 6, 2.0, [0xffffff; 2], 0, [1, 0x0010_2030]).unwrap();
+        assert_eq!([image.width(), image.height()], [20, 20]);
+        // Center pixel keeps white foreground; 2px axial neighbor is outlined; diagonal (2,2) stays clear.
+        assert_eq!(
+            &image.pixels()[(10 * side + 10) * 4..][..4],
+            &[255, 255, 255, 255]
+        );
+        assert_eq!(
+            &image.pixels()[(10 * side + 12) * 4..][..4],
+            &[0x10, 0x20, 0x30, 255]
+        );
+        assert_eq!(image.pixels()[(12 * side + 12) * 4 + 3], 0);
+    }
     #[test]
     fn glyph_codes_decode_strictly_including_sign_extended_halfwidth() {
         assert_eq!(character(TextEncoding::ShiftJis, 0x82a0).unwrap(), 'あ');
@@ -1190,6 +1751,214 @@ mod tests {
     fn invalid_font_data_or_collection_face_is_an_error() {
         assert!(FontRenderer::from_bytes(vec![], 0).is_err());
         assert!(FontRenderer::from_bytes(b"ttcf".to_vec(), 1).is_err());
+    }
+
+    #[test]
+    fn optimized_paint_and_paint_scaled_match_reference_across_modes() {
+        fn ref_composite(fg: [u8; 3], bg: [u8; 3], a: u8, b: u8) -> [u8; 4] {
+            let a = u32::from(a);
+            let behind = (u32::from(b) * (255 - a) + 127) / 255;
+            let alpha = a + behind;
+            if alpha == 0 {
+                return [0, 0, 0, 0];
+            }
+            let half = alpha / 2;
+            [
+                ((u32::from(fg[0]) * a + u32::from(bg[0]) * behind + half) / alpha) as u8,
+                ((u32::from(fg[1]) * a + u32::from(bg[1]) * behind + half) / alpha) as u8,
+                ((u32::from(fg[2]) * a + u32::from(bg[2]) * behind + half) / alpha) as u8,
+                alpha as u8,
+            ]
+        }
+
+        fn ref_paint(
+            mask: &[u8],
+            side: usize,
+            colors: [u32; 2],
+            gradient: u32,
+            outline: [u32; 2],
+            offset_shadow: bool,
+        ) -> RgbaImage {
+            let size = side - 4;
+            let bg = rgb(outline[1]);
+            let r = outline[0] as isize;
+            let mut pixels = vec![0u8; side * side * 4];
+            for y in 0..side {
+                let gy = y.saturating_sub(2).min(size - 1);
+                for x in 0..side {
+                    let gx = x.saturating_sub(2).min(size - 1);
+                    let a = mask[y * side + x];
+                    let b = if r == 0 {
+                        0
+                    } else if offset_shadow {
+                        if x > 0 && y > 0 {
+                            mask[(y - 1) * side + (x - 1)]
+                        } else {
+                            0
+                        }
+                    } else {
+                        let mut best = 0u8;
+                        for dy in -r..=r {
+                            for dx in -r..=r {
+                                let nx = x as isize + dx;
+                                let ny = y as isize + dy;
+                                if nx >= 0 && ny >= 0 && nx < side as isize && ny < side as isize {
+                                    best = best.max(mask[ny as usize * side + nx as usize]);
+                                }
+                            }
+                        }
+                        best
+                    };
+                    let fg = gradient_color(colors, gradient, size, gx, gy);
+                    pixels[(y * side + x) * 4..][..4].copy_from_slice(&ref_composite(fg, bg, a, b));
+                }
+            }
+            RgbaImage::new(side as u32, side as u32, pixels).unwrap()
+        }
+
+        let side = 23usize;
+        let mut mask = vec![0u8; side * side];
+        for y in 2..side - 2 {
+            for x in 2..side - 2 {
+                if (x + y) % 3 == 0 || (x * 7 + y * 5) % 11 == 0 {
+                    mask[y * side + x] = ((x * 29 + y * 43) % 256) as u8;
+                }
+            }
+        }
+        for outline_r in [0u32, 1, 2] {
+            for gradient in [0u32, 1, 2, 3] {
+                for offset_shadow in [false, true] {
+                    let actual = paint(
+                        &mask,
+                        side,
+                        [0x12_34_56, 0xfe_dc_ba],
+                        gradient,
+                        [outline_r, 0x20_40_60],
+                        offset_shadow,
+                    )
+                    .unwrap();
+                    let expected = ref_paint(
+                        &mask,
+                        side,
+                        [0x12_34_56, 0xfe_dc_ba],
+                        gradient,
+                        [outline_r, 0x20_40_60],
+                        offset_shadow,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "paint mismatch: r={outline_r}, gradient={gradient}, shadow={offset_shadow}"
+                    );
+                }
+            }
+        }
+
+        // Verify paint_scaled circular dilation (including fractional radii where `r_ceil > r_f + 0.35`)
+        // and coordinate mapping against the direct unoptimized reference loop.
+        for scale in [1.25f32, 1.5, 2.0, 2.1, 2.5] {
+            let logical_size = 12usize;
+            let s_side = ((logical_size + 4) as f32 * scale).round() as usize;
+            let exact_scale = s_side as f32 / (logical_size + 4) as f32;
+            let mut smask = vec![0u8; s_side * s_side];
+            for y in 4..s_side - 4 {
+                for x in 4..s_side - 4 {
+                    if (x * 5 + y * 3) % 13 == 0 {
+                        smask[y * s_side + x] = ((x * 37 + y * 19) % 256) as u8;
+                    }
+                }
+            }
+            for outline_r in [0u32, 1, 2] {
+                for gradient in [0u32, 1, 2, 3] {
+                    let actual = paint_scaled(
+                        &smask,
+                        s_side,
+                        logical_size,
+                        exact_scale,
+                        [0xaa_33_11, 0x11_88_ee],
+                        gradient,
+                        [outline_r, 0x05_10_20],
+                    )
+                    .unwrap();
+                    let r_f = outline_r as f32 * exact_scale;
+                    let r_ceil = r_f.ceil() as isize;
+                    let r2 = (r_f + 0.35) * (r_f + 0.35);
+                    let mut bg_ref = vec![0u8; s_side * s_side];
+                    if outline_r != 0 {
+                        for y in 0..s_side {
+                            for x in 0..s_side {
+                                let mut best = 0u8;
+                                for dy in -r_ceil..=r_ceil {
+                                    let ny = y as isize + dy;
+                                    if ny < 0 || ny >= s_side as isize {
+                                        continue;
+                                    }
+                                    for dx in -r_ceil..=r_ceil {
+                                        let df = dx as f32;
+                                        let dyf = dy as f32;
+                                        if df * df + dyf * dyf > r2 {
+                                            continue;
+                                        }
+                                        let nx = x as isize + dx;
+                                        if nx >= 0 && nx < s_side as isize {
+                                            best =
+                                                best.max(smask[ny as usize * s_side + nx as usize]);
+                                        }
+                                    }
+                                }
+                                bg_ref[y * s_side + x] = best;
+                            }
+                        }
+                    }
+                    let pad = 2.0 * exact_scale;
+                    let bg = rgb(0x05_10_20);
+                    let mut expected_px = vec![0u8; s_side * s_side * 4];
+                    for y in 0..s_side {
+                        let ly = (((y as f32 - pad) / exact_scale).floor().max(0.0) as usize)
+                            .min(logical_size - 1);
+                        for x in 0..s_side {
+                            let lx = (((x as f32 - pad) / exact_scale).floor().max(0.0) as usize)
+                                .min(logical_size - 1);
+                            let fg = gradient_color(
+                                [0xaa_33_11, 0x11_88_ee],
+                                gradient,
+                                logical_size,
+                                lx,
+                                ly,
+                            );
+                            expected_px[(y * s_side + x) * 4..][..4].copy_from_slice(
+                                &ref_composite(
+                                    fg,
+                                    bg,
+                                    smask[y * s_side + x],
+                                    bg_ref[y * s_side + x],
+                                ),
+                            );
+                        }
+                    }
+                    let expected =
+                        RgbaImage::new(s_side as u32, s_side as u32, expected_px).unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "paint_scaled mismatch: scale={scale}, r={outline_r}, gradient={gradient}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ink_width_clips_the_right_edge_to_the_glyph_cell() {
+        use crate::font_library::tests::minimal_ttf_with_layout;
+        for (left, right, expected) in [(-250, 500, 16), (-500, -250, 0), (1250, 1500, 32)] {
+            let bytes =
+                minimal_ttf_with_layout("Test", 65, [left, 0, right, 500], [800, -200], None);
+            let renderer = FontRenderer::from_bytes(bytes, 0).unwrap();
+            let glyph = recorded_glyph(65);
+            assert_eq!(
+                renderer.metrics().ink_width(&glyph.face, 65, 32),
+                Ok(expected)
+            );
+        }
     }
 
     #[test]
@@ -1804,6 +2573,75 @@ mod tests {
         let reshown_objs = font.prepare_objects(&messages).unwrap();
         assert_eq!(font.glyph_build_calls, 8);
         assert_eq!(reshown_objs, visible_objs);
+    }
+
+    #[test]
+    fn cvns_vector_glyphs_stay_at_logical_resolution_under_high_raster_scale() {
+        use cmvs_core::{
+            host::input::ActionInput,
+            profile::Semantics,
+            vm::dispatch::{self, Hosts},
+            vm::machine::{Machine, Step},
+        };
+
+        let mut font =
+            FontRenderer::from_bytes(crate::font_library::tests::minimal_ttf("CvnsFont"), 0)
+                .unwrap();
+        let mut messages = MessageHost::default();
+        messages.set_glyph_metrics(font.metrics());
+        messages.set_record_output(true);
+
+        let mut code = Vec::new();
+        push_call(&mut code, 0x215d, &[720, 1280, 120, 400, 0, 0, 7, 0]);
+        push_call(&mut code, 0x214e, &[1, 0]);
+        push_call(&mut code, 0x2152, &[0, u32::MAX, 0]);
+        let script = ps2_script(&code, b"AA\0");
+        let mut vm = Machine::new(&script).unwrap();
+
+        for _ in 0..2 {
+            while !matches!(vm.step().unwrap(), Step::System { .. }) {}
+            let mut hosts = Hosts {
+                messages: Some(&mut messages),
+                ..Hosts::default()
+            };
+            assert!(
+                dispatch::run(Semantics::Root, &mut vm, &mut hosts)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        while !matches!(vm.step().unwrap(), Step::System { .. }) {}
+        let mut input = ActionInput::default();
+        messages
+            .try_record_output(&mut vm, &mut input, Default::default())
+            .unwrap()
+            .unwrap();
+        messages.advance_frame(1000);
+
+        font.set_raster_scale(2.0);
+        let cmvs_objs = font.prepare_objects(&messages).unwrap();
+        let cmvs_child = &cmvs_objs[0].children[&0];
+        let cmvs_pixels = &cmvs_child.image.as_ref().unwrap().pixels;
+        let cmvs_draw = cmvs_child.draw.as_ref().unwrap();
+        let glyph_size = messages.text(7).unwrap().glyphs[0].size;
+        let logical_side = glyph_size + 4;
+        assert_eq!(cmvs_pixels.height(), logical_side * 2);
+        assert_eq!(cmvs_draw.source_rect()[3], logical_side * 2);
+        assert_eq!(cmvs_draw.scale(), [0.5, 0.5]);
+
+        // CVNS copies glyph children as 1:1 tiles onto a 1x target, ignoring words 18..20.
+        messages.enable_cvns();
+        let cvns_objs = font.prepare_objects(&messages).unwrap();
+        for child in cvns_objs[0].children.values() {
+            let pixels = &child.image.as_ref().unwrap().pixels;
+            let draw = child.draw.as_ref().unwrap();
+            assert_eq!(
+                [pixels.width(), pixels.height()],
+                [logical_side, logical_side]
+            );
+            assert_eq!(draw.source_rect()[2..4], [logical_side, logical_side]);
+            assert_eq!(draw.scale(), [1.0, 1.0]);
+        }
     }
 }
 

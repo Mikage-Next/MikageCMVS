@@ -15,9 +15,9 @@ name = "cmvs-probe"
 path = "src/main.rs"
 
 [dependencies]
-cmvs-core = { path = "../cmvs-core" }
-cmvs-font = { path = "../cmvs-font" }
-cmvs-video = { path = "../cmvs-video" }
+cmvs-core = { workspace = true, default-features = true }
+cmvs-font = { workspace = true, default-features = true }
+cmvs-video.workspace = true
 # Mikage: translation patches in Pk/ (cmvs_mobile::patch).
 cmvs-mobile = { path = "../cmvs-mobile" }
 encoding_rs.workspace = true

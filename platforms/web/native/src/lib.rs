@@ -5,14 +5,20 @@ mod fs;
 #[cfg(target_arch = "wasm32")]
 mod gpu;
 use backend::BrowserBackend;
+#[cfg(target_arch = "wasm32")]
+use cmvs_core::render::raster::RenderScale;
 use cmvs_core::{
-    MAX_PAYLOAD, host::filesystem::HostFs, profile::Registry, render::raster::ScaleFilter,
-    runtime::FrameBudget, runtime::FrameOutcome, runtime::RuntimeEvent, runtime::SaveStorage,
+    MAX_PAYLOAD,
+    format::{save::Csv2Save, system_save::Css1Save},
+    host::{filesystem::HostFs, settings::Configuration},
+    profile::Registry,
+    render::raster::ScaleFilter,
+    runtime::{FrameBudget, FrameOutcome, RuntimeEvent, SaveStorage, script_control::Startup},
 };
 use cmvs_font::font::FontRenderer;
 use cmvs_host::{EncodingPolicy, GameBootstrap, HostSession, KeyBindingPolicy, SessionConfig};
 use fs::WebFs;
-use std::{error::Error, path::Path, sync::Arc};
+use std::{error::Error, io::Read, path::Path, sync::Arc};
 use wasm_bindgen::prelude::*;
 
 fn js_error(error: impl std::fmt::Display) -> JsValue {
@@ -25,6 +31,9 @@ pub struct WebRuntime {
     session: HostSession,
     backend: BrowserBackend,
     scale_filter: Option<ScaleFilter>,
+    anti_aliasing: bool,
+    #[cfg(target_arch = "wasm32")]
+    render_scale: RenderScale,
     output: [u32; 2],
 }
 #[wasm_bindgen]
@@ -63,12 +72,20 @@ impl WebRuntime {
             return Err(js_error("WebGPU is already initialized"));
         }
         self.backend.gpu = Some(
-            gpu::BrowserGpu::new(canvas, self.backend.size)
-                .await
-                .map_err(js_error)?,
+            gpu::BrowserGpu::new(
+                canvas,
+                self.backend.size,
+                self.anti_aliasing,
+                self.render_scale,
+            )
+            .await
+            .map_err(js_error)?,
         );
         self.backend.frame = None;
         Ok(())
+    }
+    pub fn anti_aliasing(&self) -> bool {
+        self.anti_aliasing
     }
     /// An immediate screenshot suspends at its pending command until mapping completes.
     #[cfg(target_arch = "wasm32")]
@@ -115,12 +132,16 @@ impl WebRuntime {
         }
     }
     #[wasm_bindgen(constructor)]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         font: Vec<u8>,
         face: u32,
         profile: &str,
         skip_auto_resume: bool,
         scale_filter: Option<String>,
+        backup_paths: Option<Vec<String>>,
+        anti_aliasing: Option<String>,
+        render_scale: Option<String>,
     ) -> Result<WebRuntime, JsValue> {
         Self::create(
             font,
@@ -128,6 +149,9 @@ impl WebRuntime {
             profile,
             skip_auto_resume,
             scale_filter.as_deref(),
+            backup_paths.as_deref(),
+            anti_aliasing.as_deref(),
+            render_scale.as_deref(),
         )
         .map_err(js_error)
     }
@@ -154,6 +178,9 @@ impl WebRuntime {
     pub fn needs_input(&self) -> bool {
         self.session.driver.needs_input()
     }
+    pub fn cancel_code(&mut self, code: u8) {
+        self.session.input.cancel_code(code);
+    }
     pub fn width(&self) -> u32 {
         self.backend.size[0]
     }
@@ -161,10 +188,18 @@ impl WebRuntime {
         self.backend.size[1]
     }
     pub fn uses_custom_scale_filter(&self) -> bool {
-        self.scale_filter.is_some()
+        #[cfg(target_arch = "wasm32")]
+        let gpu_scaled = self.backend.gpu.is_some() && self.render_scale != RenderScale::Original;
+        #[cfg(not(target_arch = "wasm32"))]
+        let gpu_scaled = false;
+        self.scale_filter.is_some() || gpu_scaled
     }
     pub fn resize_output(&mut self, width: u32, height: u32) {
-        if self.scale_filter.is_none() || width == 0 || height == 0 {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(gpu) = &mut self.backend.gpu {
+            gpu.invalidate();
+        }
+        if !self.uses_custom_scale_filter() || width == 0 || height == 0 {
             return;
         }
         #[cfg(target_arch = "wasm32")]
@@ -270,11 +305,19 @@ impl WebRuntime {
                     input_state.set_pointer(x, y);
                     input_state.sample(bindings, input);
                 });
+            #[cfg(target_arch = "wasm32")]
+            let display = backend.preferences();
             let outcome = session
                 .driver
                 .run_slice(&mut session.runtime, budget, |runtime| {
                     runtime.tick(backend)
                 })?;
+            #[cfg(target_arch = "wasm32")]
+            if (outcome == FrameOutcome::Inactive || display != backend.preferences())
+                && let Some(gpu) = &mut backend.gpu
+            {
+                gpu.invalidate();
+            }
             match outcome {
                 FrameOutcome::Yield => {
                     session
@@ -312,12 +355,16 @@ impl WebRuntime {
         })()
         .map_err(js_error)
     }
+    #[allow(clippy::too_many_arguments)]
     fn create(
         font: Vec<u8>,
         face: u32,
         profile: &str,
         skip: bool,
         scale_filter: Option<&str>,
+        backup_paths: Option<&[String]>,
+        anti_aliasing: Option<&str>,
+        render_scale: Option<&str>,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let root = Path::new("/game");
         let fs: Arc<dyn HostFs> = Arc::new(WebFs);
@@ -331,6 +378,9 @@ impl WebRuntime {
             return Err(
                 "CVNS games require audio support that is unavailable in the browser player".into(),
             );
+        }
+        if let Some(paths) = backup_paths {
+            validate_backup(&bootstrap, paths)?;
         }
         let font = FontRenderer::from_bytes(font, face)?.with_text_encoding(bootstrap.encoding);
         let mut session = bootstrap.into_session(
@@ -351,14 +401,78 @@ impl WebRuntime {
             session.runtime.machine().text_encoding(),
         )?;
         let scale_filter = session.runtime.scale_filter_override(scale_filter)?;
+        let anti_aliasing = session.runtime.anti_aliasing_override(anti_aliasing)?;
+        let render_scale = session.runtime.render_scale_override(render_scale)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = render_scale;
         let output = backend.size;
         Ok(Self {
             session,
             backend,
             scale_filter,
+            anti_aliasing,
+            #[cfg(target_arch = "wasm32")]
+            render_scale,
             output,
         })
     }
+}
+
+fn validate_backup(
+    boot: &GameBootstrap,
+    paths: &[String],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let selection = &boot.game.selection;
+    let expected_id = std::cell::LazyCell::new(|| {
+        let declared = selection.record.map(|r| r.game_id).or_else(|| {
+            Startup::execute(&boot.script, selection.profile)
+                .ok()?
+                .bootstrap
+                .settings()
+                .get(&0x201d)
+                .copied()
+        });
+        selection.profile.css1_game_id(declared)
+    });
+    for path in paths {
+        let validate = || -> Result<(), Box<dyn Error + Send + Sync>> {
+            let Some(name) = path.strip_prefix("/user/") else {
+                return Err("invalid backup path".into());
+            };
+            let path = Path::new(path);
+            if matches!(name, "cmvs.cfg" | "cmvs.cfg.bak") {
+                Configuration::read_with_fs(&*boot.fs, path)?;
+                return Ok(());
+            }
+            let system = matches!(name, "system.dat" | "system.bak");
+            let slot = name
+                .strip_prefix("save")
+                .and_then(|name| name.strip_suffix(".dat"))
+                .is_some_and(|slot| slot.len() >= 3 && slot.bytes().all(|b| b.is_ascii_digit()));
+            if !system && !slot && !matches!(name, "savedel.dat" | "savetemp.dat") {
+                return Ok(());
+            }
+            let mut bytes = Vec::new();
+            boot.fs
+                .open_read(path)?
+                .take(MAX_PAYLOAD as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_PAYLOAD {
+                return Err("save exceeds supported size".into());
+            }
+            if system {
+                let id = Css1Save::decode(&bytes)?.layout().game_id;
+                if id != 0 && expected_id.is_some_and(|expected| expected != id) {
+                    return Err("CSS1 game identifier differs from target".into());
+                }
+            } else {
+                Csv2Save::decode(&bytes)?;
+            }
+            Ok(())
+        };
+        validate().map_err(|error| format!("Invalid backup entry {path}: {error}"))?;
+    }
+    Ok(())
 }
 
 /// Stable save namespace derived from the selected profile and input data evidence.

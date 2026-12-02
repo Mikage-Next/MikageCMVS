@@ -23,6 +23,8 @@ enum FastForwardKey: UInt32 {
     @ObservationIgnored private var viewportFrame = CGRect.zero
     @ObservationIgnored private var scaledCpuCanvas = false
     private var clock: CADisplayLink?
+    @ObservationIgnored private var tickInFlight = false
+    @ObservationIgnored private var pendingTickTime: CFTimeInterval?
     private var previous: CFTimeInterval?
     private var frames = 0
     @ObservationIgnored private var measuringPerformance = false
@@ -94,6 +96,9 @@ enum FastForwardKey: UInt32 {
                     NotificationCenter.default.addObserver(
                         self, selector: #selector(routeChanged), name: AVAudioSession.routeChangeNotification,
                         object: audio)
+                    NotificationCenter.default.addObserver(
+                        self, selector: #selector(mediaServicesReset), name: AVAudioSession.mediaServicesWereResetNotification,
+                        object: nil)
                 }
             } catch {
                 fail(error)
@@ -208,6 +213,7 @@ enum FastForwardKey: UInt32 {
 
     private func syncActivity() {
         let paused = self.paused
+        pendingTickTime = nil
         previous = nil
         sampleStart = nil
         framesPerSecond = nil
@@ -220,35 +226,46 @@ enum FastForwardKey: UInt32 {
         if ready { invoke { cmvs_apple_pause($0, paused) } }
     }
     #if os(iOS)
-        @objc private func audioInterrupted(_ note: Notification) {
+        @objc nonisolated private func audioInterrupted(_ note: Notification) {
             guard let kind = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
-            Task { @MainActor in
-                guard !closed else { return }
+            let flags = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !closed else { return }
                 interruptionOngoing = kind == AVAudioSession.InterruptionType.began.rawValue
                 interrupted = true
                 syncActivity()
-                let flags = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
                 if !interruptionOngoing && !routePaused && AVAudioSession.InterruptionOptions(rawValue: flags).contains(.shouldResume) {
                     resumeAudio()
                 } else if !interruptionOngoing { controls = true }
             }
         }
-        @objc private func routeChanged(_ note: Notification) {
+        @objc nonisolated private func routeChanged(_ note: Notification) {
             guard let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                 reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue
             else { return }
-            Task { @MainActor in
-                guard !closed else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !closed else { return }
                 routePaused = true
                 interrupted = true
                 controls = true
                 syncActivity()
             }
         }
+        @objc nonisolated private func mediaServicesReset(_ note: Notification) {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !closed else { return }
+                interruptionOngoing = false
+                interrupted = true
+                syncActivity()
+                if routePaused { controls = true } else { resumeAudio() }
+            }
+        }
         func resumeAudio() {
             guard interrupted, !interruptionOngoing, !closed else { return }
             do {
-                try AVAudioSession.sharedInstance().setActive(true)
+                let audio = AVAudioSession.sharedInstance()
+                try audio.setCategory(.playback)
+                try audio.setActive(true)
                 try engine.queue.sync {
                     if let api = engine.api { try api.check(cmvs_apple_restart_audio(api.handle)) }
                 }
@@ -262,100 +279,104 @@ enum FastForwardKey: UInt32 {
             }
         }
     #endif
-    private func tick(_ delta: UInt32) throws -> (Int32, CGImage?, [[String: Any]]) {
-        let recording = debugRecording
-        let start = recording.map { _ in ProcessInfo.processInfo.systemUptime }
-        var trace = CmvsAppleTickInput()
-        var status: Int32 = -1
-        defer {
-            if let recording, let start {
-                let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 1_000_000)
-                let input = trace.sampled ? recording.sample(
-                    primaryHeld: trace.primary_held, touchPositionSampled: trace.touch_position_sampled) : nil
-                recording.append(.tick(frame: frames + 1, deltaMs: delta, elapsedUs: elapsed,
-                                       status: .init(rawValue: status) ?? .failed, input: input), at: start)
-            }
+    @objc func step(_ link: CADisplayLink) {
+        tick(at: link.timestamp)
+    }
+    private func tick(at time: CFTimeInterval) {
+        guard ready, !closed, !paused else { return }
+        if tickInFlight {
+            // Keep the latest refresh so a small overrun needn't cost another full interval.
+            pendingTickTime = time
+            return
         }
-        return try engine.queue.sync {
-            guard let api = engine.api else { throw PlayerError("Game closed.") }
-            status = recording == nil
-                ? cmvs_apple_tick(api.handle, delta) : cmvs_apple_tick_traced(api.handle, delta, &trace)
-            if status < 0 {
-                let fallback = PlayerError(engineMessage: api.text)
-                if cmvs_apple_next_event(api.handle) == 1,
-                   let stop = try? JSONDecoder().decode(StopDiagnostic.self, from: Data(api.text.utf8)) {
-                    throw stop
+        let start = previous ?? time - 0.016
+        previous = start
+        let delta = UInt32(min(250, max(0, (time - start) * 1000)))
+        let cpuPresentation: Bool? = game.options.metal ? nil : scaledCpuCanvas
+        let recording = debugRecording
+        let lastDispatch = recording?.latestDispatch
+        let traced = recording != nil
+        tickInFlight = true
+        engine.queue.async { [engine] in
+            let began = traced ? ProcessInfo.processInfo.systemUptime : 0
+            var trace = CmvsAppleTickInput()
+            let result = Result { try engine.tick(delta, cpuPresentation: cpuPresentation, traced: traced, trace: &trace) }
+            let elapsed = traced ? Int((ProcessInfo.processInfo.systemUptime - began) * 1_000_000) : 0
+            let input = trace.sampled ? DebugRecording.InputSample(
+                primaryHeld: trace.primary_held, touchPositionSampled: trace.touch_position_sampled,
+                lastDispatch: lastDispatch) : nil
+            DispatchQueue.main.async {
+                self.tickInFlight = false
+                guard !self.closed, self.error == nil else { return }
+                if let recording, recording === self.debugRecording {
+                    let status = (try? result.get().status) ?? -1
+                    recording.append(.tick(frame: self.frames + 1, deltaMs: delta, elapsedUs: elapsed,
+                                           status: .init(rawValue: status) ?? .failed, input: input))
                 }
-                throw fallback
+                do { try self.complete(result.get(), at: time) } catch { self.fail(error) }
+                if let pending = self.pendingTickTime {
+                    self.pendingTickTime = nil
+                    self.tick(at: pending)
+                }
             }
-            var events = [[String: Any]]()
-            while cmvs_apple_next_event(api.handle) == 1 { events.append(try api.object()) }
-            let image = status == 1 && !game.options.metal ? try engine.image(presentation: scaledCpuCanvas) : nil
-            return (status, image, events)
         }
     }
-    @objc func step(_ link: CADisplayLink) {
-        guard ready, !closed else { return }
-        let start = previous ?? link.timestamp - 0.016
-        previous = start
-        let delta = UInt32(min(250, max(0, (link.timestamp - start) * 1000)))
-        do {
-            let result = try tick(delta)
-            if result.0 == 2 {
-                finish()
-                return
-            }
-            if result.0 == 1 {
-                previous = link.timestamp
-                frames += 1
-                if let image = result.1 { cpu.contents = image }
-            }
-            samplePerformance(at: link.timestamp)
-            for e in result.2 {
-                switch e["kind"] as? String {
-                case "audioPaused":
-                    interrupted = true
-                    routePaused = true
-                    controls = true
-                    syncActivity()
-                case "title": title = e["text"] as? String ?? title
-                case "display": display(e)
-                case "layout": resize(viewSize, scale)
-                case "windowSize":
-                    if let size = e["size"] as? [Int], size.count == 2 {
-                        resizeWindow?(CGSize(width: size[0], height: size[1]))
-                    }
-                case "visibility": cursorVisible?(e["visible"] as? Bool ?? true)
-                case "warp":
-                    if let xy = e["point"] as? [Double], xy.count == 2 { warp?(CGPoint(x: xy[0], y: xy[1])) }
-                case "cursor": cursor?(e["cursor"] as? [String: Any])
-                case "font":
-                    let name = e["face"] as? String
-                    if let id = e["fontID"] as? String { dialogFont = fonts.first { $0.id == id } }
-                    else if e["fontID"] != nil { dialogFont = nil }
-                    else if e["default"] as? Bool == true { dialogFont = font }
-                    else if let name { dialogFont = fonts.first { $0.name == name || $0.family == name } }
-                    else { dialogFont = nil }
-                    fallthrough
-                case "message", "comment":
-                    controls = false
-                    draft = e["text"] as? String ?? ""
-                    dialog = e
-                    syncActivity()
-                default: break
+
+    private func complete(_ result: Engine.Tick, at time: CFTimeInterval) throws {
+        if result.status == 2 {
+            finish()
+            return
+        }
+        if result.status == 1 {
+            if previous != nil { previous = time }
+            frames += 1
+            if let image = result.image { cpu.contents = image }
+        }
+        samplePerformance(at: time)
+        for e in result.events {
+            switch e["kind"] as? String {
+            case "audioPaused":
+                interrupted = true
+                routePaused = true
+                controls = true
+                syncActivity()
+            case "title": title = e["text"] as? String ?? title
+            case "display": display(e)
+            case "layout": resize(viewSize, scale)
+            case "windowSize":
+                if let size = e["size"] as? [Int], size.count == 2 {
+                    resizeWindow?(CGSize(width: size[0], height: size[1]))
                 }
+            case "visibility": cursorVisible?(e["visible"] as? Bool ?? true)
+            case "warp":
+                if let xy = e["point"] as? [Double], xy.count == 2 { warp?(CGPoint(x: xy[0], y: xy[1])) }
+            case "cursor": cursor?(e["cursor"] as? [String: Any])
+            case "font":
+                let name = e["face"] as? String
+                if let id = e["fontID"] as? String { dialogFont = fonts.first { $0.id == id } }
+                else if e["fontID"] != nil { dialogFont = nil }
+                else if e["default"] as? Bool == true { dialogFont = font }
+                else if let name { dialogFont = fonts.first { $0.name == name || $0.family == name } }
+                else { dialogFont = nil }
+                fallthrough
+            case "message", "comment":
+                controls = false
+                draft = e["text"] as? String ?? ""
+                dialog = e
+                syncActivity()
+            default: break
             }
-            if result.0 == 1 && !paused && !controls {
-                accessibility.update(at: link.timestamp, engine: engine, cpuFrame: scaledCpuCanvas ? nil : result.1)
+        }
+        if result.status == 1 && !paused && !controls {
+            accessibility.update(at: time, engine: engine, cpuFrame: scaledCpuCanvas ? nil : result.image)
+        }
+        if smokeFrames > 0 && frames == smokeFrames {
+            if let path = ProcessInfo.processInfo.environment["CMVS_SMOKE_OUTPUT"] {
+                try engine.queue.sync { try engine.screenshot(to: URL(fileURLWithPath: path)) }
             }
-            if smokeFrames > 0 && frames == smokeFrames {
-                if let path = ProcessInfo.processInfo.environment["CMVS_SMOKE_OUTPUT"] {
-                    try engine.queue.sync { try engine.screenshot(to: URL(fileURLWithPath: path)) }
-                }
-                NSLog("CMVS_SMOKE_OK frames=%d", frames)
-                finish()
-            }
-        } catch { fail(error) }
+            NSLog("CMVS_SMOKE_OK frames=%d", frames)
+            finish()
+        }
     }
     private func display(_ info: [String: Any]) {
         let filter: CALayerContentsFilter = info["linear"] as? Bool == true ? .linear : .nearest
@@ -368,11 +389,26 @@ enum FastForwardKey: UInt32 {
         guard ready, !closed else { return }
         do { try engine.queue.sync { if let api = engine.api { try api.check(f(api.handle)) } } } catch { fail(error) }
     }
+    func enqueueInput(_ action: @escaping @Sendable (OpaquePointer) -> Int32) {
+        guard ready, !closed, !paused else { return }
+        engine.queue.async { [engine] in
+            guard let api = engine.api else { return }
+            do { try api.check(action(api.handle)) } catch {
+                DispatchQueue.main.async { if !self.closed { self.fail(error) } }
+            }
+        }
+    }
+
+    @discardableResult func pointer(_ point: CGPoint, scale: CGFloat) -> Bool {
+        guard ready, !closed, !paused else { return false }
+        enqueueInput { cmvs_apple_pointer($0, point.x * scale, point.y * scale) }
+        return CGRect(origin: .zero, size: viewSize).contains(point) && viewportFrame.contains(point)
+    }
     #if os(iOS)
         func touch(_ id: UInt64, phase: DebugRecording.Phase, x: CGFloat, y: CGFloat) {
-            guard ready, !closed else { return }
+            guard ready, !closed, !paused else { return }
             debugRecording?.dispatch(id, phase: phase)
-            invoke { cmvs_apple_touch($0, id, phase.nativeCode, x, y) }
+            enqueueInput { cmvs_apple_touch($0, id, phase.nativeCode, x, y) }
         }
     #endif
     func key(_ code: UInt32, _ down: Bool) {
@@ -381,7 +417,7 @@ enum FastForwardKey: UInt32 {
             if down { keyboardFastForward.insert(modifier) } else { keyboardFastForward.remove(modifier) }
             if lockedFastForward.contains(modifier) { return }
         }
-        invoke { cmvs_apple_key($0, code, down) }
+        enqueueInput { cmvs_apple_key($0, code, down) }
     }
     func pulse(_ code: UInt32) {
         key(code, true)
@@ -391,7 +427,7 @@ enum FastForwardKey: UInt32 {
         guard canFastForward else { return }
         if locked { lockedFastForward.insert(modifier) } else { lockedFastForward.remove(modifier) }
         if !keyboardFastForward.contains(modifier) {
-            invoke { cmvs_apple_key($0, modifier.rawValue, locked) }
+            enqueueInput { cmvs_apple_key($0, modifier.rawValue, locked) }
         }
     }
     func capture() {

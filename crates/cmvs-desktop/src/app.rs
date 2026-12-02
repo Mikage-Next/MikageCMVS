@@ -1,6 +1,8 @@
 use crate::encoding::EncodingChoice;
 use crate::game_input::{GameInput, event_key};
 use crate::{DesktopInput, InputEvent, NativeBackend, TextEncoding};
+#[cfg(feature = "wgpu-renderer")]
+use cmvs_core::render::raster::RenderScale;
 use cmvs_core::render::raster::{RgbaImage, ScaleFilter};
 use cmvs_core::{
     format::cpz::ArchiveIndex, format::cursor::CursorBitmap, format::pb3, host::input::KeyBindings,
@@ -49,6 +51,9 @@ Text, audio and display:
   --renderer <cpu|wgpu>       cpu is the default; wgpu needs the wgpu-renderer feature
   --scale-filter <name>       game, nearest, bilinear, keys, mitchell, lanczos3,
                               lanczos3-anti-ringing, or lanczos4
+  --anti-aliasing <off|on>    smooth scaled/rotated GPU sprites (requires --renderer wgpu)
+  --render-scale <mode>       1x, auto, 1.5x, 2x, or 3x internal GPU resolution
+                              (requires --renderer wgpu when above 1x)
   --save-frame <new.png>      export the last fully presented frame to a new file on exit
   --image-archive <cpz> --preview-image <name>
                               preview an ASCII-named PB3 image
@@ -103,6 +108,7 @@ fn warp_native_cursor(
 
 #[cfg(feature = "wgpu-renderer")]
 struct GpuDesktop {
+    frame: Option<cmvs_wgpu::GpuFrame>,
     renderer: cmvs_wgpu::Renderer,
     presenter: cmvs_wgpu::Presenter,
     instance: cmvs_wgpu::wgpu::Instance,
@@ -145,6 +151,10 @@ struct App {
     aspect_scaling: std::cell::Cell<bool>,
     render_mode: std::cell::Cell<RenderMode>,
     scale_filter: Option<ScaleFilter>,
+    #[cfg(feature = "wgpu-renderer")]
+    anti_aliasing: bool,
+    #[cfg(feature = "wgpu-renderer")]
+    render_scale: RenderScale,
     fullscreen_monitor: std::cell::RefCell<crate::FullscreenMonitor>,
     windowed_size: std::cell::Cell<[u32; 2]>,
 }
@@ -258,6 +268,11 @@ impl App {
         if let Some(image) = &self.preview_image {
             return renderer.preview_image(image);
         }
+        let logical = self.startup.screen_size();
+        let render_size = renderer.resolved_render_size(logical);
+        if let Some(font) = self.font.as_mut() {
+            font.set_raster_scale(RenderScale::font_scale(logical, render_size));
+        }
         cmvs_host::with_gpu_target(
             &self.startup,
             self.font.as_mut(),
@@ -273,23 +288,11 @@ impl App {
         )
     }
     #[cfg(feature = "wgpu-renderer")]
-    fn redraw_gpu(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
+    fn redraw_gpu(&mut self, force: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
         let window = self.window.as_ref().ok_or("no window")?.clone();
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 {
             return Ok(());
-        }
-        if u64::from(size.width) * u64::from(size.height) > 16 * 1024 * 1024 {
-            return Err("desktop surface exceeds research pixel limit".into());
-        }
-        let frame = self.gpu_frame()?;
-        let gpu = self.gpu.as_mut().ok_or("GPU is not initialized")?;
-        if gpu.presenter.lost {
-            gpu.presenter = cmvs_wgpu::Presenter::new(
-                gpu.instance.create_surface(window.clone())?,
-                &gpu.adapter,
-                &gpu.renderer,
-            )?;
         }
         let (aspect_mode, filter) = if self.preview_image.is_some() {
             (1, ScaleFilter::Nearest)
@@ -305,19 +308,53 @@ impl App {
                     .unwrap_or_else(|| self.render_mode.get().filter()),
             )
         };
-        if gpu.presenter.present(
+        if self.preview_image.is_none()
+            && let Some(gpu) = self.gpu.as_mut()
+        {
+            let viewport = cmvs_core::render::viewport::Viewport::new(
+                self.startup.screen_size(),
+                [size.width, size.height],
+                aspect_mode,
+            )
+            .ok()
+            .map(|view| [view.width, view.height]);
+            gpu.renderer.set_viewport_size(viewport);
+        }
+        let preview = self.preview_image.is_some();
+        let frame = if preview || self.driver.ready() {
+            self.gpu_frame()?
+        } else if let Some(frame) = self.gpu.as_ref().and_then(|gpu| gpu.frame.clone()) {
+            frame
+        } else {
+            return Ok(());
+        };
+        let gpu = self.gpu.as_mut().ok_or("GPU is not initialized")?;
+        if gpu.presenter.lost {
+            gpu.presenter = cmvs_wgpu::Presenter::new(
+                gpu.instance.create_surface(window.clone())?,
+                &gpu.adapter,
+                &gpu.renderer,
+            )?;
+        }
+        if force || self.startup.capture_due() {
+            gpu.presenter.invalidate();
+        }
+        if gpu.presenter.present_if_changed(
             &gpu.renderer,
             &frame,
             [size.width, size.height],
             aspect_mode,
             filter,
-            self.preview_image.is_some(),
-        )? && self.preview_image.is_none()
+            preview,
+        )? && !preview
         {
-            if self.startup.capture_due() {
+            gpu.frame = Some(frame.clone());
+            if self.driver.ready() && self.startup.capture_due() {
                 self.startup.supply_capture(frame.read()?)?;
             }
             self.device_frame = Some(Box::new(frame));
+        } else if gpu.presenter.lost {
+            window.request_redraw();
         }
         Ok(())
     }
@@ -325,15 +362,13 @@ impl App {
         self.error = Some(error.to_string());
         el.exit();
     }
-    fn redraw(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        // A resize/redraw can arrive between VM budget slices. Keep the previous
-        // presented canvas until the engine, rather than the host budget, yields.
-        if self.preview_image.is_none() && !self.driver.ready() {
-            return Ok(());
-        }
+    fn redraw(&mut self, _force: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
         #[cfg(feature = "wgpu-renderer")]
         if self.use_gpu {
-            return self.redraw_gpu();
+            return self.redraw_gpu(_force);
+        }
+        if self.preview_image.is_none() && !self.driver.ready() {
+            return Ok(());
         }
         let image = self.frame()?;
         let window = self.window.as_ref().ok_or("no window")?;
@@ -341,8 +376,8 @@ impl App {
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
             return Ok(());
         };
-        if u64::from(size.width) * u64::from(size.height) > 16 * 1024 * 1024 {
-            return Err("desktop surface exceeds research pixel limit".into());
+        if u64::from(size.width) * u64::from(size.height) > 64 * 1024 * 1024 {
+            return Err("desktop software surface exceeds pixel limit".into());
         }
         let surface = self.surface.as_mut().ok_or("no surface")?;
         surface.resize(w, h).map_err(|e| e.to_string())?;
@@ -410,6 +445,7 @@ impl App {
             render_mode: &self.render_mode,
             fullscreen_monitor: &self.fullscreen_monitor,
             windowed_size: &self.windowed_size,
+            last_frame: &mut self.last_frame,
             fonts: self.font.as_ref(),
             device_frame: self.device_frame.as_deref(),
             #[cfg(windows)]
@@ -423,7 +459,8 @@ impl App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        if self.window.is_some() {
+        if let Some(window) = &self.window {
+            window.request_redraw();
             return;
         }
         let result = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -454,10 +491,19 @@ impl ApplicationHandler for App {
                     cmvs_wgpu::wgpu::InstanceDescriptor::new_without_display_handle().with_env(),
                 );
                 let surface = instance.create_surface(window.clone())?;
-                let (renderer, adapter) = cmvs_wgpu::Renderer::new(&instance, Some(&surface))?;
+                let (mut renderer, adapter) = cmvs_wgpu::Renderer::new(&instance, Some(&surface))?;
+                renderer.set_anti_aliasing(self.anti_aliasing);
+                renderer.set_render_scale(self.render_scale);
                 println!("# GPU adapter {:?}", adapter.get_info());
+                if self.anti_aliasing {
+                    println!("# GPU sprite anti-aliasing enabled");
+                }
+                if self.render_scale != RenderScale::Original {
+                    println!("# GPU internal render scale={:?}", self.render_scale);
+                }
                 let presenter = cmvs_wgpu::Presenter::new(surface, &adapter, &renderer)?;
                 self.gpu = Some(GpuDesktop {
+                    frame: None,
                     renderer,
                     presenter,
                     instance,
@@ -484,6 +530,7 @@ impl ApplicationHandler for App {
                 render_mode: &self.render_mode,
                 fullscreen_monitor: &self.fullscreen_monitor,
                 windowed_size: &self.windowed_size,
+                last_frame: &mut self.last_frame,
                 fonts: self.font.as_ref(),
                 device_frame: self.device_frame.as_deref(),
                 #[cfg(windows)]
@@ -525,7 +572,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                if let Err(error) = self.redraw() {
+                if let Err(error) = self.redraw(true) {
                     let renderer = if self.use_gpu { "wgpu" } else { "cpu" };
                     let vm = self.startup.machine();
                     let message = format!(
@@ -537,8 +584,11 @@ impl ApplicationHandler for App {
                     self.fail(el, message)
                 }
             }
-            WindowEvent::Resized(_) => self.window.as_ref().expect("window").request_redraw(),
+            WindowEvent::Resized(_) | WindowEvent::Occluded(false) => {
+                self.window.as_ref().expect("window").request_redraw()
+            }
             WindowEvent::Focused(focus) => {
+                self.last_frame = Instant::now();
                 self.input.push(InputEvent::Focus(focus));
                 self.game_input.focus(focus, self.startup.input_mut());
                 if self.native_input && self.preview_image.is_none() {
@@ -662,6 +712,7 @@ impl ApplicationHandler for App {
             return;
         }
         if !self.halted
+            && self.preview_image.is_none()
             && let Some(window) = &self.window
         {
             let now = Instant::now();
@@ -703,43 +754,51 @@ impl ApplicationHandler for App {
             });
             let mut yielded = false;
             let mut inactive = false;
-            let outcome = self.driver.run_slice(&mut self.startup, &mut FrameBudget::time(Duration::from_millis(8)), |startup| {
-                let mut backend = NativeBackend {
-                    logical_size: startup.screen_size(),
-                    window: &window,
-                    event_loop: el,
-                    encoding: self.encoding,
-                    aspect_mode: &self.aspect_mode,
-                    aspect_scaling: &self.aspect_scaling,
-                    render_mode: &self.render_mode,
-                    fullscreen_monitor: &self.fullscreen_monitor,
-                    windowed_size: &self.windowed_size,
-                    fonts: self.font.as_ref(),
-                    device_frame: self.device_frame.as_deref(),
-                    #[cfg(windows)]
-                    masked_cursor: &self.masked_cursor,
-                };
-                let had_fade = startup.scene().fade().current().is_some();
-                let outcome = startup.tick(&mut backend);
-                for command in startup.take_unreviewed_notices() {
-                    println!(
-                        "# UNREVIEWED system command 0x{:04x} allowed with {} (default policy, first use)",
-                        0x2000 + command,
-                        cmvs_core::vm::dispatch::semantics_name(
-                            startup.gate().profile(),
-                            command
-                        )
-                    );
-                }
-                if !had_fade && let Some(fade) = startup.scene().fade().current() {
-                    println!("# fade started {fade:?}");
-                }
-                if matches!(outcome, Ok(RuntimeEvent::MainEnteredWithoutSnapshot)) {
-                    println!("# main entered at step {}; snapshot NOT built, saving unavailable", startup.steps());
-                    return Ok(RuntimeEvent::Progress);
-                }
-                outcome
-            });
+            let outcome = self.driver.run_slice_batched(
+                &mut self.startup,
+                &mut FrameBudget::time(Duration::from_millis(8)),
+                |startup, max_steps| {
+                    let mut backend = NativeBackend {
+                        logical_size: startup.screen_size(),
+                        window: &window,
+                        event_loop: el,
+                        encoding: self.encoding,
+                        aspect_mode: &self.aspect_mode,
+                        aspect_scaling: &self.aspect_scaling,
+                        render_mode: &self.render_mode,
+                        fullscreen_monitor: &self.fullscreen_monitor,
+                        windowed_size: &self.windowed_size,
+                        last_frame: &mut self.last_frame,
+                        fonts: self.font.as_ref(),
+                        device_frame: self.device_frame.as_deref(),
+                        #[cfg(windows)]
+                        masked_cursor: &self.masked_cursor,
+                    };
+                    let had_fade = startup.scene().fade().current().is_some();
+                    let (used, outcome) = startup.tick_batch(max_steps, &mut backend);
+                    for command in startup.take_unreviewed_notices() {
+                        println!(
+                            "# UNREVIEWED system command 0x{:04x} allowed with {} (default policy, first use)",
+                            0x2000 + command,
+                            cmvs_core::vm::dispatch::semantics_name(
+                                startup.gate().profile(),
+                                command
+                            )
+                        );
+                    }
+                    if !had_fade && let Some(fade) = startup.scene().fade().current() {
+                        println!("# fade started {fade:?}");
+                    }
+                    if let Ok(RuntimeEvent::MainEnteredWithoutSnapshot) = outcome {
+                        println!(
+                            "# main entered at step {}; snapshot NOT built, saving unavailable",
+                            startup.steps()
+                        );
+                        return (used, Ok(RuntimeEvent::Progress));
+                    }
+                    (used, outcome)
+                },
+            );
             match outcome {
                 Ok(FrameOutcome::Stopped(RuntimeEvent::Quit)) => {
                     println!("# script requested quit");
@@ -820,14 +879,9 @@ impl ApplicationHandler for App {
                     return;
                 }
             }
-            // Keep the core's inactive audio/movie polling policy. Active VM
-            // budget slices, unlike inactivity, must never advance a frame.
             if (yielded || inactive) && !self.halted {
                 let now = Instant::now();
-                let delta = now
-                    .duration_since(self.last_frame)
-                    .as_millis()
-                    .min(u128::from(u32::MAX)) as u32;
+                let delta = now.duration_since(self.last_frame).as_millis().min(250) as u32;
                 self.last_frame = now;
                 let had_fade = self.startup.scene().fade().current().is_some();
                 let advanced = if yielded {
@@ -835,8 +889,7 @@ impl ApplicationHandler for App {
                         .finish_frame(&mut self.startup, delta)
                         .map(|_| ())
                 } else {
-                    // Inactivity still services the existing audio/movie policy.
-                    self.startup.advance_playback(delta)
+                    self.startup.poll_audio_output()
                 };
                 if let Err(error) = advanced {
                     self.fail(el, error);
@@ -847,32 +900,35 @@ impl ApplicationHandler for App {
                         "# fade completed and removed; elapsed wall time drives frame updates"
                     );
                 }
+                if yielded
+                    && (self.use_gpu || self.startup.capture_due())
+                    && let Err(error) = self.redraw(false)
+                {
+                    self.fail(el, error);
+                    return;
+                }
                 if yielded && self.startup.capture_due() {
-                    if let Err(error) = self.redraw() {
+                    // Minimized/zero-sized surfaces skip presentation; still satisfy the
+                    // pending capture from the off-screen logical frame when font/GPU owns it.
+                    #[cfg(feature = "wgpu-renderer")]
+                    let frame = if self.use_gpu {
+                        self.gpu_frame().and_then(|gpu| gpu.read())
+                    } else {
+                        self.frame()
+                    };
+                    #[cfg(not(feature = "wgpu-renderer"))]
+                    let frame = self.frame();
+                    if let Err(error) = frame.and_then(|img| self.startup.supply_capture(img)) {
                         self.fail(el, error);
                         return;
                     }
-                    // Minimized/zero-sized surfaces skip presentation; still satisfy the
-                    // pending capture from the off-screen logical frame when font/GPU owns it.
-                    if self.startup.capture_due() {
-                        #[cfg(feature = "wgpu-renderer")]
-                        let frame = if self.use_gpu {
-                            self.gpu_frame().and_then(|gpu| gpu.read())
-                        } else {
-                            self.frame()
-                        };
-                        #[cfg(not(feature = "wgpu-renderer"))]
-                        let frame = self.frame();
-                        if let Err(error) = frame.and_then(|img| self.startup.supply_capture(img)) {
-                            self.fail(el, error);
-                            return;
-                        }
-                    }
                 }
             }
-            window.request_redraw();
+            if !inactive && (!self.use_gpu || self.halted) {
+                window.request_redraw();
+            }
         }
-        if !self.halted {
+        if !self.halted && self.preview_image.is_none() {
             el.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
         } else if let Some(deadline) = self.deadline {
             el.set_control_flow(ControlFlow::WaitUntil(deadline));
@@ -918,6 +974,8 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut save_frame = None;
     let mut use_gpu = false;
     let mut scale_filter = None;
+    let mut anti_aliasing: Option<bool> = None;
+    let mut render_scale: Option<String> = None;
     let mut native_audio = false;
     let mut native_input = true;
     let mut record_text = false;
@@ -971,6 +1029,8 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             "--input",
             "--renderer",
             "--scale-filter",
+            "--anti-aliasing",
+            "--render-scale",
             "--audio",
         ]
         .iter()
@@ -1031,6 +1091,31 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             }
         } else if flag == "--scale-filter" {
             scale_filter = Some(value.into_string().map_err(|_| "invalid scale filter")?);
+        } else if flag == "--anti-aliasing" {
+            anti_aliasing = Some(match value.to_str() {
+                Some("off" | "0" | "false") => false,
+                Some("on" | "1" | "true") => true,
+                _ => return Err("anti-aliasing must be off or on".into()),
+            });
+        } else if flag == "--render-scale" {
+            let text = value.into_string().map_err(|_| "invalid render scale")?;
+            if !matches!(
+                text.as_str(),
+                "1x" | "1"
+                    | "original"
+                    | "game"
+                    | "auto"
+                    | "native"
+                    | "1.5x"
+                    | "1.5"
+                    | "2x"
+                    | "2"
+                    | "3x"
+                    | "3"
+            ) {
+                return Err("render-scale must be 1x, auto, 1.5x, 2x, or 3x".into());
+            }
+            render_scale = Some(text);
         } else if flag == "--audio" {
             native_audio = match value.to_str() {
                 Some("native") => true,
@@ -1057,6 +1142,16 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     if preview_name.is_some() != image_archive.is_some() {
         return Err("preview-image and image-archive must be supplied together".into());
+    }
+    if anti_aliasing == Some(true) && !use_gpu {
+        return Err("--anti-aliasing on requires --renderer wgpu".into());
+    }
+    if render_scale
+        .as_deref()
+        .is_some_and(|v| !matches!(v, "1x" | "1" | "original" | "game"))
+        && !use_gpu
+    {
+        return Err("--render-scale requires --renderer wgpu".into());
     }
     let root = PathBuf::from(root).canonicalize()?;
     let fs = default_host_fs();
@@ -1168,7 +1263,7 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             "# skip-auto-resume: clear the script's startup auto-load flag after system-save loading; save files unchanged"
         );
     }
-    if native_audio {
+    if native_audio && preview_image.is_none() {
         #[cfg(feature = "audio-output")]
         {
             runtime.set_audio_backend(Box::new(cmvs_audio::NativeAudio::new(&root)?))?;
@@ -1195,6 +1290,11 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     let display_preferences = startup.display_preferences();
     let scale_filter = startup.scale_filter_override(scale_filter.as_deref())?;
+    let anti_aliasing = startup
+        .anti_aliasing_override(anti_aliasing.map(|enabled| if enabled { "on" } else { "off" }))?;
+    let render_scale = startup.render_scale_override(render_scale.as_deref())?;
+    #[cfg(not(feature = "wgpu-renderer"))]
+    let _ = (anti_aliasing, render_scale);
     let fullscreen_monitor_mode = startup.platform().fullscreen_monitor_mode();
     let canvas = startup.screen_size();
     let mut game_input = GameInput::default();
@@ -1240,6 +1340,10 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         aspect_scaling: std::cell::Cell::new(display_preferences.aspect_scaling),
         render_mode: std::cell::Cell::new(RenderMode::try_from(display_preferences.render_mode)?),
         scale_filter,
+        #[cfg(feature = "wgpu-renderer")]
+        anti_aliasing,
+        #[cfg(feature = "wgpu-renderer")]
+        render_scale,
         fullscreen_monitor: std::cell::RefCell::new(crate::FullscreenMonitor::new(
             fullscreen_monitor_mode,
         )),
@@ -1263,17 +1367,18 @@ fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     if let Some(error) = app.error {
         return Err(error.into());
     }
-    if app
-        .startup
-        .save_preferences(cmvs_core::host::settings::DisplayPreferences {
-            fullscreen: app
-                .window
-                .as_ref()
-                .is_some_and(|w| w.fullscreen().is_some()),
-            aspect_mode: app.aspect_mode.get(),
-            aspect_scaling: app.aspect_scaling.get(),
-            render_mode: app.render_mode.get() as u32,
-        })?
+    if app.preview_image.is_none()
+        && app
+            .startup
+            .save_preferences(cmvs_core::host::settings::DisplayPreferences {
+                fullscreen: app
+                    .window
+                    .as_ref()
+                    .is_some_and(|w| w.fullscreen().is_some()),
+                aspect_mode: app.aspect_mode.get(),
+                aspect_scaling: app.aspect_scaling.get(),
+                render_mode: app.render_mode.get() as u32,
+            })?
     {
         println!("# user settings saved");
     }

@@ -1,11 +1,11 @@
 use super::{Runtime, SystemOutput};
 use crate::{
     FormatError,
-    audio::AudioHost,
-    message_flags::MessageFlags,
-    raster::ScaleFilter,
-    save_menu::{profile_int, profile_string},
-    settings::{Configuration, DisplayPreferences, SettingsHost},
+    host::audio::AudioHost,
+    host::settings::{Configuration, DisplayPreferences, SettingsHost},
+    render::raster::{RenderScale, ScaleFilter},
+    runtime::message_flags::MessageFlags,
+    runtime::save_menu::{profile_int, profile_string},
 };
 use std::error::Error;
 
@@ -21,6 +21,7 @@ impl Runtime {
         let settings = SettingsHost::from_ini(bytes);
         settings.check_font_face()?;
         self.settings = settings;
+        self.sync_message_settings();
         self.message_flags = MessageFlags::from_ini(bytes);
         self.save_menu.set_confirmations(
             profile_int(bytes, "SYSTEM_INFO", "DLG_LOAD", 0) != 0,
@@ -71,6 +72,57 @@ impl Runtime {
             b"lanczos4" => Ok(Some(ScaleFilter::Lanczos4)),
             _ => Err(FormatError(
                 "SCALE_FILTER must be game, nearest, bilinear, keys, mitchell, lanczos3, lanczos3-anti-ringing, or lanczos4",
+            )),
+        }
+    }
+
+    /// Resolve GPU sprite anti-aliasing, with a launch choice taking priority over `cmvs.cfg`.
+    pub fn anti_aliasing_override(&self, launch: Option<&str>) -> Result<bool, FormatError> {
+        let configured;
+        let value = match launch {
+            Some(value) => value.as_bytes(),
+            None => {
+                configured = profile_string(
+                    self.configuration.bytes(),
+                    "CMVS_RS_DISPLAY",
+                    "ANTI_ALIASING",
+                    b"off",
+                    16,
+                );
+                &configured
+            }
+        };
+        match value {
+            b"0" | b"off" | b"false" => Ok(false),
+            b"1" | b"on" | b"true" => Ok(true),
+            _ => Err(FormatError("ANTI_ALIASING must be off, on, 0, or 1")),
+        }
+    }
+
+    /// Resolve internal GPU scene resolution scaling, with a launch choice taking priority.
+    pub fn render_scale_override(&self, launch: Option<&str>) -> Result<RenderScale, FormatError> {
+        let configured;
+        let value = match launch {
+            Some(value) => value.as_bytes(),
+            None => {
+                configured = profile_string(
+                    self.configuration.bytes(),
+                    "CMVS_RS_DISPLAY",
+                    "RENDER_SCALE",
+                    b"1x",
+                    16,
+                );
+                &configured
+            }
+        };
+        match value {
+            b"1x" | b"1" | b"original" | b"game" => Ok(RenderScale::Original),
+            b"auto" | b"native" => Ok(RenderScale::Auto),
+            b"1.5x" | b"1.5" => Ok(RenderScale::X1_5),
+            b"2x" | b"2" => Ok(RenderScale::X2),
+            b"3x" | b"3" => Ok(RenderScale::X3),
+            _ => Err(FormatError(
+                "RENDER_SCALE must be 1x, auto, 1.5x, 2x, or 3x",
             )),
         }
     }
@@ -174,7 +226,7 @@ impl Runtime {
         configuration.set_integer(
             "GRAPHIC_CONFIG",
             "ASPECT_RATIO_FILTER",
-            crate::settings::render_mode_to_ini(display.render_mode),
+            crate::host::settings::render_mode_to_ini(display.render_mode),
         )?;
         let id = self.system_save_identifier();
         let Some(SystemOutput::Profile(profile)) = &mut self.system_output else {

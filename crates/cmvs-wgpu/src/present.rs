@@ -12,6 +12,7 @@ struct ScaleGroup {
 pub(super) struct Scaling {
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
+    blit_pipeline: wgpu::RenderPipeline,
     intermediate_pipeline: wgpu::RenderPipeline,
     intermediate: Option<Shared<Texture>>,
     buffer: wgpu::Buffer,
@@ -32,7 +33,8 @@ impl Scaling {
     }
 
     fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        let (layout, pipeline, intermediate_pipeline) = scaling_pipelines(device, format);
+        let (layout, pipeline, blit_pipeline, intermediate_pipeline) =
+            scaling_pipelines(device, format);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scaling parameters"),
             size: 48,
@@ -42,6 +44,7 @@ impl Scaling {
         Self {
             layout,
             pipeline,
+            blit_pipeline,
             intermediate_pipeline,
             intermediate: None,
             buffer,
@@ -107,6 +110,20 @@ impl Scaling {
         target: &wgpu::TextureView,
         options: ScaleOptions,
     ) {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        self.encode(device, queue, &mut encoder, source, target, options);
+        queue.submit([encoder.finish()]);
+    }
+
+    fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &Shared<Texture>,
+        target: &wgpu::TextureView,
+        options: ScaleOptions,
+    ) {
         let ScaleOptions {
             view,
             filter,
@@ -137,14 +154,16 @@ impl Scaling {
             0,
             i32::from(anti_ringing),
         ];
-        let mut encoder = device.create_command_encoder(&Default::default());
+        let [xs, ys] = view.visible_ranges();
+        let visible_width = (xs.end - xs.start) as u32;
+        let visible_height = (ys.end - ys.start) as u32;
+        let same_size = [width, height] == [view.width, view.height];
         let mut intermediate = None;
         if !matches!(filter, ScaleFilter::Nearest | ScaleFilter::Bilinear)
-            && [width, height] != [view.width, view.height]
+            && !same_size
+            && visible_width > 0
+            && visible_height > 0
         {
-            let [xs, ys] = view.visible_ranges();
-            let visible_width = (xs.end - xs.start) as u32;
-            let visible_height = (ys.end - ys.start) as u32;
             // Choose the smaller intermediate, with the cropped margins omitted.
             let vertical_first = u64::from(visible_width) * u64::from(height)
                 > u64::from(width) * u64::from(visible_height);
@@ -172,10 +191,11 @@ impl Scaling {
             let binding = self.bind(device, source, source);
             let image = self.intermediate.as_ref().expect("intermediate texture");
             encode_scale(
-                &mut encoder,
+                encoder,
                 &image.view,
                 &self.intermediate_pipeline,
                 &binding,
+                None,
             );
             intermediate = Some(Shared::clone(image));
         }
@@ -190,8 +210,20 @@ impl Scaling {
         let image = intermediate.as_ref().unwrap_or(source);
         let original = if anti_ringing { source } else { image };
         let binding = self.bind(device, image, original);
-        encode_scale(&mut encoder, target, &self.pipeline, &binding);
-        queue.submit([encoder.finish()]);
+        // When not showing a preview checkerboard, hardware LoadOp::Clear(BLACK) paints any
+        // letterbox margins for free, so clip the shader pass to the visible game rectangle.
+        let viewport = (!preview).then_some([
+            xs.start as f32,
+            ys.start as f32,
+            visible_width as f32,
+            visible_height as f32,
+        ]);
+        let pipeline = if !preview && same_size {
+            &self.blit_pipeline
+        } else {
+            &self.pipeline
+        };
+        encode_scale(encoder, target, pipeline, &binding, viewport);
     }
 }
 
@@ -200,6 +232,7 @@ fn encode_scale(
     target: &wgpu::TextureView,
     pipeline: &wgpu::RenderPipeline,
     group: &wgpu::BindGroup,
+    viewport: Option<[f32; 4]>,
 ) {
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("frame scaling"),
@@ -214,19 +247,39 @@ fn encode_scale(
         })],
         ..Default::default()
     });
+    if let Some([x, y, w, h]) = viewport {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        pass.set_viewport(x, y, w, h, 0.0, 1.0);
+    }
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, group, &[]);
     pass.draw(0..3, 0..1);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Output {
+    pub size: [u32; 2],
+    pub aspect_mode: u32,
+    pub filter: ScaleFilter,
+    pub preview: bool,
+}
+
+pub(super) struct AcquiredSurface {
+    output: wgpu::SurfaceTexture,
+    view: Viewport,
+    settings: Output,
+}
+
 /// Window presentation is separate from the logical CMVS canvas.
 pub struct Presenter {
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
+    pub lost: bool,
     config: wgpu::SurfaceConfiguration,
     scaling: Scaling,
-    format: wgpu::TextureFormat,
-    pub lost: bool,
     configured: bool,
+    last_presented: Option<(GpuFrame, Output)>,
 }
 impl Presenter {
     pub fn new(
@@ -235,24 +288,33 @@ impl Presenter {
         renderer: &Renderer,
     ) -> Result<Self> {
         let caps = surface.get_capabilities(adapter);
-        let format = *caps.formats.first().ok_or("no GPU surface formats")?;
-        let view_format = format.remove_srgb_suffix();
+        let format = *caps
+            .formats
+            .iter()
+            .find(|f| !f.is_srgb())
+            .or(caps.formats.first())
+            .ok_or("no GPU surface formats")?;
         let mut config = surface
             .get_default_config(adapter, 1, 1)
             .ok_or("no GPU surface configuration")?;
         config.format = format;
-        config.view_formats = vec![view_format];
-        let scaling = Scaling::new(&renderer.device, view_format);
+        config.view_formats.clear();
+        let scaling = Scaling::new(&renderer.device, format);
         Ok(Self {
-            surface,
+            surface: Some(surface),
+            lost: false,
             config,
             scaling,
-            format: view_format,
-            lost: false,
             configured: false,
+            last_presented: None,
         })
     }
-    /// Returns false when no frame was presented (zero size, timeout, or surface recovery).
+    /// Request a repaint even if the canvas and output settings still match.
+    pub fn invalidate(&mut self) {
+        self.last_presented = None;
+    }
+
+    /// Force a redraw, including when the window system requests the same frame again.
     pub fn present(
         &mut self,
         renderer: &Renderer,
@@ -262,9 +324,58 @@ impl Presenter {
         filter: impl Into<ScaleFilter>,
         preview: bool,
     ) -> Result<bool> {
+        self.invalidate();
+        self.present_if_changed(renderer, frame, size, aspect_mode, filter, preview)
+    }
+
+    /// Returns true only after presentation. An unchanged frame skips surface acquisition.
+    pub fn present_if_changed(
+        &mut self,
+        renderer: &Renderer,
+        frame: &GpuFrame,
+        size: [u32; 2],
+        aspect_mode: u32,
+        filter: impl Into<ScaleFilter>,
+        preview: bool,
+    ) -> Result<bool> {
         renderer.check()?;
-        if size.contains(&0) {
+        let filter = filter.into();
+        let settings = Output {
+            size,
+            aspect_mode,
+            filter,
+            preview,
+        };
+        // The retained frame prevents its texture from being recycled for other pixels.
+        if self.configured
+            && !self.lost
+            && self.last_presented.as_ref().is_some_and(|(last, output)| {
+                *output == settings
+                    && last.logical_size == frame.logical_size
+                    && Shared::ptr_eq(&last.target, &frame.target)
+            })
+        {
             return Ok(false);
+        }
+        let Some(acquired) = self.acquire_surface(renderer, frame.logical_size, settings)? else {
+            return Ok(false);
+        };
+        let mut encoder = renderer.device.create_command_encoder(&Default::default());
+        self.encode_acquired(renderer, &mut encoder, frame, &acquired);
+        renderer.queue.submit([encoder.finish()]);
+        self.finish_acquired(renderer, frame, acquired)
+    }
+
+    pub(super) fn acquire_surface(
+        &mut self,
+        renderer: &Renderer,
+        logical_size: [u32; 2],
+        settings: Output,
+    ) -> Result<Option<AcquiredSurface>> {
+        self.invalidate();
+        let size = settings.size;
+        if size.contains(&0) {
+            return Ok(None);
         }
         if size
             .iter()
@@ -272,52 +383,80 @@ impl Presenter {
         {
             return Err("GPU surface exceeds device limits".into());
         }
+        let Some(surface) = &self.surface else {
+            return Ok(None);
+        };
+        let view = Viewport::new(logical_size, size, settings.aspect_mode)?;
         if !self.configured || self.config.width != size[0] || self.config.height != size[1] {
             self.config.width = size[0];
             self.config.height = size[1];
-            self.surface.configure(&renderer.device, &self.config);
+            surface.configure(&renderer.device, &self.config);
             self.configured = true;
         }
-        let output = match self.surface.get_current_texture() {
+        let output = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
                 self.configured = false;
                 frame
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(false);
+                return Ok(None);
             }
             wgpu::CurrentSurfaceTexture::Lost => {
+                // A window can only back one native surface. Release it before the host rebuilds.
+                self.surface = None;
                 self.lost = true;
-                return Ok(false);
+                return Ok(None);
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.configured = false;
-                return Ok(false);
+                return Ok(None);
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 renderer.check()?;
                 return Err("GPU surface validation failed".into());
             }
         };
-        let view = Viewport::new(frame.size, size, aspect_mode)?;
-        let target = output.texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(self.format),
-            ..Default::default()
-        });
-        self.scaling.draw(
+        Ok(Some(AcquiredSurface {
+            output,
+            view,
+            settings,
+        }))
+    }
+
+    pub(super) fn encode_acquired(
+        &mut self,
+        renderer: &Renderer,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &GpuFrame,
+        acquired: &AcquiredSurface,
+    ) {
+        let target = acquired.output.texture.create_view(&Default::default());
+        self.scaling.encode(
             &renderer.device,
             &renderer.queue,
+            encoder,
             &frame.target,
             &target,
             ScaleOptions {
-                view,
-                filter: filter.into(),
-                preview,
+                view: acquired.view,
+                filter: acquired.settings.filter,
+                preview: acquired.settings.preview,
             },
         );
-        renderer.queue.present(output);
+    }
+
+    pub(super) fn finish_acquired(
+        &mut self,
+        renderer: &Renderer,
+        frame: &GpuFrame,
+        acquired: AcquiredSurface,
+    ) -> Result<bool> {
+        renderer.queue.present(acquired.output);
         renderer.check()?;
+        if self.configured {
+            self.last_presented = Some((frame.clone(), acquired.settings));
+        }
         Ok(true)
     }
 }
@@ -327,6 +466,7 @@ fn scaling_pipelines(
     view_format: wgpu::TextureFormat,
 ) -> (
     wgpu::BindGroupLayout,
+    wgpu::RenderPipeline,
     wgpu::RenderPipeline,
     wgpu::RenderPipeline,
 ) {
@@ -396,7 +536,22 @@ fn scaling_pipelines(
 
     (
         layout,
-        pipeline("fs", view_format),
+        pipeline(
+            if view_format.is_srgb() {
+                "fs_srgb"
+            } else {
+                "fs"
+            },
+            view_format,
+        ),
+        pipeline(
+            if view_format.is_srgb() {
+                "fs_blit_srgb"
+            } else {
+                "fs_blit"
+            },
+            view_format,
+        ),
         pipeline("fs_intermediate", wgpu::TextureFormat::Rgba16Float),
     )
 }
@@ -416,7 +571,7 @@ pub(crate) fn scale_image(
         return Err("GPU canvas exceeds device limits".into());
     }
     renderer.bindings.clear();
-    let source = renderer.texture(image)?;
+    let source = renderer.texture(image, Sampling::default())?;
     let target = renderer.canvases.acquire(&renderer.device, size);
     let scaling = renderer
         .scaling
@@ -438,6 +593,8 @@ pub(crate) fn scale_image(
         device: renderer.device.clone(),
         queue: renderer.queue.clone(),
         size,
+        logical_size: size,
+        readback: None,
     })
 }
 
@@ -501,6 +658,8 @@ mod tests {
                         device: gpu.device.clone(),
                         queue: gpu.queue.clone(),
                         size,
+                        logical_size: size,
+                        readback: None,
                     },
                     &image,
                     mode,
@@ -508,6 +667,39 @@ mod tests {
                 ));
             }
         }
+        // Some surfaces only offer an sRGB target and cannot create alternate views.
+        let size = [13, 14];
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target = Texture::with_format(
+            &gpu.device,
+            size,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            format,
+        );
+        Scaling::new(&gpu.device, format).draw(
+            &gpu.device,
+            &gpu.queue,
+            &source.target,
+            &target.view,
+            ScaleOptions {
+                view: Viewport::new(source.size, size, 1).unwrap(),
+                filter: ScaleFilter::Bilinear,
+                preview: false,
+            },
+        );
+        frames.push((
+            GpuFrame {
+                target,
+                size,
+                logical_size: size,
+                device: gpu.device.clone(),
+                queue: gpu.queue.clone(),
+                readback: None,
+            },
+            &image,
+            1,
+            ScaleFilter::Bilinear,
+        ));
         // Reuse the intermediate with a different original before reading either result.
         let solid = RgbaImage::new(11, 7, [240, 25, 100, 255].repeat(77)).unwrap();
         let filter = ScaleFilter::Lanczos3 { anti_ringing: true };

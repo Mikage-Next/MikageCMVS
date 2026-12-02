@@ -1,6 +1,6 @@
 //! QUIT and RESET for the hash-bound cmvs-20160201 layout.
 use super::{Runtime, RuntimeEvent};
-use crate::{dispatch::RuntimeCall, script_control::ScriptSource};
+use crate::{runtime::script_control::ScriptSource, vm::dispatch::RuntimeCall};
 use std::error::Error;
 
 impl Runtime {
@@ -13,7 +13,7 @@ impl Runtime {
         // pending, with the old VM and hosts intact; no game file is ever written.
         let replacement = if command == 0x03 {
             let script = self.source.load(self.main_script_name)?;
-            Some(crate::machine::Machine::prepare_main(
+            Some(crate::vm::machine::Machine::prepare_main(
                 self.main_script_name.to_vec(),
                 script,
             )?)
@@ -39,17 +39,17 @@ impl Runtime {
         Ok(RuntimeEvent::Progress)
     }
 
-    fn finish_reset(&mut self, replacement: crate::machine::PreparedMain) {
+    fn finish_reset(&mut self, replacement: crate::vm::machine::PreparedMain) {
         self.machine.replace_main(replacement);
         self.control.main_replaced();
         self.save_image = Default::default();
         self.thumbnail = None;
-        let screen_size =
-            crate::viewport::ScreenSize::new(self.screen_size()).expect("validated at startup");
-        self.scene = crate::scene::SceneHost::for_profile(self.gate.profile());
+        let screen_size = crate::render::viewport::ScreenSize::new(self.screen_size())
+            .expect("validated at startup");
+        self.scene = crate::render::scene::SceneHost::for_profile(self.gate.profile());
         self.scene.set_screen_size(screen_size);
         self.camera.reset();
-        self.buttons = crate::buttons::ButtonHost::for_profile(self.gate.profile());
+        self.buttons = crate::runtime::buttons::ButtonHost::for_profile(self.gate.profile());
         self.buttons.set_screen_size(screen_size);
         self.movies.restore(Default::default());
         self.messages.reset_objects();
@@ -68,8 +68,8 @@ impl Runtime {
 mod tests {
     use super::*;
     use crate::{
-        machine::Machine, platform::RecordingBackend, profile::Registry, ps3::Script,
-        snapshot::SaveImage,
+        format::ps3::Script, format::snapshot::SaveImage, host::platform::RecordingBackend,
+        profile::Registry, vm::machine::Machine,
     };
 
     /// A synthetic game whose start script requests a screen capture (0x2304), then
@@ -140,11 +140,11 @@ mod tests {
         let mut run = requested(true);
         assert!(run.capture_due() && run.capture().requested());
         assert!(run.capture().image().is_none());
-        let wrong = crate::raster::RgbaImage::new(1, 1, vec![0; 4]).unwrap();
+        let wrong = crate::render::raster::RgbaImage::new(1, 1, vec![0; 4]).unwrap();
         assert!(run.supply_capture(wrong).is_err());
         assert!(run.capture_due());
         let pixels = [9, 8, 7, 0].repeat((width * height) as usize);
-        let frame = crate::raster::RgbaImage::new(width, height, pixels).unwrap();
+        let frame = crate::render::raster::RgbaImage::new(width, height, pixels).unwrap();
         run.supply_capture(frame.clone()).unwrap();
         assert!(!run.capture_due() && !run.capture().requested());
         // Held like a drawn capture: opaque.
@@ -274,7 +274,7 @@ mod tests {
             }
             let [width, height] = supplied.screen_size();
             let pixels = [4, 5, 6, 0].repeat((width * height) as usize);
-            let frame = crate::raster::RgbaImage::new(width, height, pixels).unwrap();
+            let frame = crate::render::raster::RgbaImage::new(width, height, pixels).unwrap();
             supplied.supply_capture(frame).unwrap();
             assert!(!supplied.capture_due() && !supplied.capture().requested());
             assert_eq!(
@@ -448,7 +448,7 @@ mod tests {
         run.messages.set_default_face(b"Retained Face");
         run.scene.particle_effects.insert(
             0,
-            crate::effect_objects::ParticleEffect {
+            crate::render::scene::effects::ParticleEffect {
                 template: None,
                 x87_arithmetic: false,
                 mode: 0,
@@ -476,7 +476,7 @@ mod tests {
             if kind == 2 {
                 run.scene.fragment_effects.insert(
                     3,
-                    crate::effect_objects::FragmentEffect {
+                    crate::render::scene::effects::FragmentEffect {
                         parameters: [20, 1000],
                         elapsed: 0,
                         complete: false,
@@ -487,18 +487,18 @@ mod tests {
             } else if kind == 1 {
                 run.scene.collision_effects.insert(
                     2,
-                    crate::effect_objects::CollisionEffect::new(
+                    crate::render::scene::effects::CollisionEffect::new(
                         0,
                         [0; 2],
                         0,
                         Default::default(),
-                        &mut crate::random::CrtRandom::new(0),
+                        &mut crate::host::random::CrtRandom::new(0),
                     ),
                 );
             } else {
                 run.scene.falling_effects.insert(
                     1,
-                    crate::effect_objects::FallingEffect {
+                    crate::render::scene::effects::FallingEffect {
                         template: None,
                         parameters: [0; 4],
                         follow: true,
@@ -525,17 +525,17 @@ mod tests {
         }
         run.scene.collision_effects.insert(
             2,
-            crate::effect_objects::CollisionEffect::new(
+            crate::render::scene::effects::CollisionEffect::new(
                 0,
                 [0; 2],
                 0,
                 Default::default(),
-                &mut crate::random::CrtRandom::new(0),
+                &mut crate::host::random::CrtRandom::new(0),
             ),
         );
         run.scene.falling_effects.insert(
             1,
-            crate::effect_objects::FallingEffect {
+            crate::render::scene::effects::FallingEffect {
                 template: None,
                 parameters: [0; 4],
                 follow: true,
@@ -562,7 +562,10 @@ mod tests {
         assert_eq!(run.audio.settings(), audio);
         assert_eq!(run.gesture, gesture);
         assert_eq!(&*run.messages.default_face(), b"Retained Face");
-        assert_eq!(run.scene.clear(), crate::scene::ClearState::default());
+        assert_eq!(
+            run.scene.clear(),
+            crate::render::scene::ClearState::default()
+        );
         assert!(run.scene.particle_effects().is_empty());
         assert!(run.scene.falling_effects().is_empty());
         assert!(run.scene.collision_effects().is_empty());
@@ -578,11 +581,11 @@ mod tests {
     #[test]
     fn save_profile_operations_use_profile_fs_not_runtime_fs() {
         use crate::{
-            filesystem::{File, HostFs, Metadata, OpenOptions, StdFs},
+            format::snapshot::CapturedSave,
+            format::system_save::{ProfileSystemSave, SystemSaveSource},
+            host::filesystem::{File, HostFs, Metadata, OpenOptions, StdFs},
+            runtime::save_menu::SaveSource,
             runtime::{RuntimeOptions, SaveStorage},
-            save_menu::SaveSource,
-            snapshot::CapturedSave,
-            system_save::{ProfileSystemSave, SystemSaveSource},
         };
         use std::{
             io,
@@ -688,9 +691,9 @@ mod tests {
             .unwrap();
         let script = Script::decode(&raw).unwrap();
 
-        let mut header = [0u8; crate::save::HEADER_SIZE];
+        let mut header = [0u8; crate::format::save::HEADER_SIZE];
         header[..4].copy_from_slice(b"CSV2");
-        header[4..8].copy_from_slice(&(crate::save::HEADER_SIZE as u32).to_le_bytes());
+        header[4..8].copy_from_slice(&(crate::format::save::HEADER_SIZE as u32).to_le_bytes());
         header[548..550].copy_from_slice(&0u16.to_le_bytes());
 
         // Phase 1: seed user/system.dat and user/save000.dat via a normal session.
@@ -789,6 +792,8 @@ mod tests {
         call(&mut code, 0x210b, &[16]);
         call(&mut code, 0x210c, &[8]);
         call(&mut code, 0x210d, &[3]);
+        call(&mut code, 0x201c, &[]);
+        let after_clock_pc = code.len();
         call(&mut code, 0x2178, &[0x8000_0000 | 6]); // base window title +340
         call(&mut code, 0x21a6, &[2, 2]); // 0x22b0 thumbnail 2x2
         call(&mut code, 0x200a, &[0x223344]);
@@ -867,6 +872,13 @@ mod tests {
         run.thumbnail = Some(bmp);
 
         let mut backend = RecordingBackend::default();
+        run.set_save_clock(Box::new(|| [2024, 2, 29, 13, 24, 56]));
+        while run.machine.pc() != after_clock_pc {
+            assert_eq!(run.tick(&mut backend).unwrap(), RuntimeEvent::Progress);
+        }
+        for (index, value) in [(4, 20240229), (5, 132456), (6, 4)] {
+            assert_eq!(run.machine.state().system_integer(index), Some(value));
+        }
         while run.machine.pc() != after_capture_pc {
             let ev = run.tick(&mut backend).unwrap();
             assert!(matches!(
@@ -917,7 +929,26 @@ mod tests {
             .state_mut()
             .set_string(3, b"persist_new")
             .unwrap();
-        run.load_slot(1, &mut backend).unwrap();
+        struct OfflineAudio;
+        impl crate::host::audio::AudioBackend for OfflineAudio {
+            fn play(
+                &mut self,
+                _: &crate::host::audio::AudioRequest,
+            ) -> Result<bool, Box<dyn Error + Send + Sync>> {
+                Err("audio offline".into())
+            }
+            fn stop_bgm(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
+                Err("audio offline".into())
+            }
+        }
+        run.platform.set_restored_scene_title(b"changed");
+        let device = std::mem::replace(&mut run.audio_backend, Box::new(OfflineAudio));
+        assert_eq!(
+            run.load_slot(1, &mut backend).unwrap_err().to_string(),
+            "audio offline"
+        );
+        assert!(run.platform.scene_title().is_empty());
+        run.audio_backend = device;
         assert_eq!(run.machine.pc(), after_capture_pc);
         assert_eq!(run.machine.state().integer(2), Some(123));
         assert_eq!(run.machine.state().integer(8), Some(888));
@@ -927,6 +958,13 @@ mod tests {
             Some(b"persist_new".as_slice())
         );
         assert_eq!(run.save_info.values(), [Some(101), Some(202), Some(303)]);
+
+        assert!(run.thumbnail.take().is_some());
+        assert!(run.save_slot(2).unwrap());
+        run.load_slot(1, &mut backend).unwrap();
+        assert!(run.thumbnail.is_some());
+        run.load_slot(2, &mut backend).unwrap();
+        assert!(run.thumbnail.is_none());
 
         let registered = root.join("data/Saves");
         std::fs::create_dir_all(&registered).unwrap();
@@ -958,23 +996,31 @@ mod tests {
         let registry = Registry::builtin();
         let cvns = registry.profile("cvns-20090203").unwrap();
         let cmvs = registry.profile("cmvs-20160201").unwrap();
-        assert!(crate::scene::SceneHost::for_profile(cvns).cvns().is_some());
-        assert!(crate::scene::SceneHost::for_profile(cmvs).cvns().is_none());
-        assert_eq!(
-            crate::audio::AudioHost::for_profile(cvns, &[]).se_channel_count(),
-            crate::audio::CVNS_SE_CHANNELS
-        );
-        assert_eq!(
-            crate::audio::AudioHost::for_profile(cmvs, &[]).se_channel_count(),
-            crate::audio::SE_CHANNELS
+        assert!(
+            crate::render::scene::SceneHost::for_profile(cvns)
+                .cvns()
+                .is_some()
         );
         assert!(
-            crate::system_save::SystemSaveHost::for_profile(cvns)
+            crate::render::scene::SceneHost::for_profile(cmvs)
+                .cvns()
+                .is_none()
+        );
+        assert_eq!(
+            crate::host::audio::AudioHost::for_profile(cvns, &[]).se_channel_count(),
+            crate::host::audio::CVNS_SE_CHANNELS
+        );
+        assert_eq!(
+            crate::host::audio::AudioHost::for_profile(cmvs, &[]).se_channel_count(),
+            crate::host::audio::SE_CHANNELS
+        );
+        assert!(
+            crate::format::system_save::SystemSaveHost::for_profile(cvns)
                 .css0_starts
                 .is_some()
         );
         assert!(
-            crate::system_save::SystemSaveHost::for_profile(cmvs)
+            crate::format::system_save::SystemSaveHost::for_profile(cmvs)
                 .css0_starts
                 .is_none()
         );
@@ -987,13 +1033,19 @@ mod tests {
         let mut run = Runtime::new(&script, &root, &game, 0).unwrap();
         assert!(run.scene.cvns().is_some());
         assert!(run.messages.cvns().is_some());
-        assert_eq!(run.audio.se_channel_count(), crate::audio::CVNS_SE_CHANNELS);
+        assert_eq!(
+            run.audio.se_channel_count(),
+            crate::host::audio::CVNS_SE_CHANNELS
+        );
 
         let replacement = Machine::prepare_main(b"main.pss".to_vec(), script.clone()).unwrap();
         run.finish_reset(replacement);
         assert!(run.scene.cvns().is_some());
         assert!(run.messages.cvns().is_some());
-        assert_eq!(run.audio.se_channel_count(), crate::audio::CVNS_SE_CHANNELS);
+        assert_eq!(
+            run.audio.se_channel_count(),
+            crate::host::audio::CVNS_SE_CHANNELS
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

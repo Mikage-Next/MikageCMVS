@@ -296,6 +296,26 @@ fn contextual_loader_resolves_nested_references_through_the_same_source() {
 }
 
 #[test]
+fn contextual_loader_resolves_a_reference_without_a_cache() {
+    struct Uncached(Files);
+    impl ImageSource for Uncached {
+        fn read(&mut self, name: &[u8]) -> Result<Option<Vec<u8>>, Box<dyn Error + Send + Sync>> {
+            self.0.read(name)
+        }
+    }
+
+    let mut source = Uncached(Files {
+        files: BTreeMap::from([
+            (b"base.pb3".to_vec(), delta(1, 1, &[[1, 2, 3, 4]])),
+            (b"top.pb3".to_vec(), patch(1, 1, b"base", &[0x80], &[])),
+        ]),
+        ..Files::default()
+    });
+    let got = image::load(&mut source, b"top.pb3").unwrap().unwrap();
+    assert_eq!(got.pixels.pixels(), &[3, 2, 1, 4]);
+}
+
+#[test]
 fn contextual_loader_rejects_cycles_missing_bases_and_deep_chains() {
     let mut source = Files::default();
     source
@@ -405,6 +425,41 @@ fn registered_loader_caches_reference_bytes_and_defers_outer_insertion() {
             .pixels(),
         &[3, 2, 1, 4]
     );
+}
+
+#[test]
+fn decoded_overlay_hits_refill_and_touch_the_raw_reference_cache() {
+    use cmvs_core::{format::cpz::Cpz3Index, host::image::ImageArchives};
+    let root = crate::support::temp_dir::TempDir::new("overlay-alias");
+    let base = delta(1, 1, &[[1, 2, 3, 4]]);
+    let mut file = std::fs::File::create(root.join("images.cpz")).unwrap();
+    Cpz3Index::write(
+        &mut file,
+        &[
+            (b"base.pb3".to_vec(), base.clone()),
+            (b"top.pb3".to_vec(), patch(1, 1, b"base", &[0x80], &[])),
+            (b"other".to_vec(), base.clone()),
+            (b"third".to_vec(), base.clone()),
+        ],
+    )
+    .unwrap();
+    let paths = BTreeMap::from([((0x2011, 0), b"images.cpz".to_vec())]);
+    let mut archives = ImageArchives::new(&root).unwrap();
+    archives.set_decoded_cache_limit(1024);
+    image::load(&mut archives.with_paths(&paths), b"top.pb3").unwrap();
+    archives.set_raw_cache_limit(0);
+    archives.set_raw_cache_limit(2 * base.len());
+    let mut source = archives.with_paths(&paths);
+    image::load(&mut source, b"top.pb3").unwrap(); // Refill base after eviction.
+    source.cache_next_read().unwrap();
+    source.read(b"other").unwrap().unwrap();
+    image::load(&mut source, b"top.pb3").unwrap(); // Promote base ahead of other.
+    source.cache_next_read().unwrap();
+    source.read(b"third").unwrap().unwrap();
+    let empty = BTreeMap::new();
+    let mut source = archives.with_paths(&empty);
+    source.cache_next_read().unwrap();
+    assert_eq!(source.read(b"base.pb3").unwrap(), Some(base));
 }
 
 #[test]

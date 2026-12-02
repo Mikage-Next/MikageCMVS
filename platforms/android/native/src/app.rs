@@ -6,9 +6,16 @@ use android_activity::{
 };
 use cmvs_audio::{HostAudioControl, NativeAudio};
 use cmvs_core::{
-    host::filesystem::resolve_under, host::input::KeyBindings, render::raster::ScaleFilter,
-    runtime::FrameBudget, runtime::FrameDriver, runtime::FrameOutcome, runtime::Runtime,
-    runtime::RuntimeEvent, runtime::SaveStorage,
+    host::filesystem::resolve_under,
+    host::input::KeyBindings,
+    render::raster::{RenderScale, ScaleFilter},
+    render::viewport::Viewport as CoreViewport,
+    runtime::FrameBudget,
+    runtime::FrameDriver,
+    runtime::FrameOutcome,
+    runtime::Runtime,
+    runtime::RuntimeEvent,
+    runtime::SaveStorage,
 };
 use cmvs_font::font::FontRenderer;
 use cmvs_host::{
@@ -33,7 +40,7 @@ const FRAME_TIME: Duration = Duration::from_millis(16);
 struct Graphics {
     // Drop the surface before its owning native window.
     presenter: Presenter,
-    frame: Option<Arc<GpuFrame>>,
+    frame: Option<GpuFrame>,
     renderer: Renderer,
     adapter: wgpu::Adapter,
     instance: wgpu::Instance,
@@ -42,9 +49,12 @@ struct Graphics {
 struct Player {
     audio_control: HostAudioControl,
     graphics: Option<Graphics>,
+    suspended_frame: Option<cmvs_core::render::raster::RgbaImage>,
     startup: Runtime,
     backend: MobileBackend,
     scale_filter: Option<ScaleFilter>,
+    anti_aliasing: bool,
+    render_scale: RenderScale,
     touch: TouchInput,
     bindings: KeyBindings,
     resumed: bool,
@@ -61,6 +71,9 @@ impl Player {
     }
     fn sync_input(&mut self) {
         let active = self.active();
+        if let Some(graphics) = &mut self.graphics {
+            graphics.presenter.invalidate();
+        }
         self.driver.suspend();
         self.audio_control.set_active(active);
         self.touch.focus(active, self.startup.input_mut());
@@ -73,6 +86,12 @@ impl Player {
         self.audio_control.set_active(false);
         self.touch.focus(false, self.startup.input_mut());
         self.startup.set_focused(false);
+        if let Some(frame) = self.backend.frame.take() {
+            match frame.read() {
+                Ok(image) => self.suspended_frame = Some(image),
+                Err(error) => log::warn!("Could not preserve suspended frame: {error}"),
+            }
+        }
         self.graphics = None;
         log::info!("Surface released");
     }
@@ -89,17 +108,18 @@ impl Player {
         });
         let surface = instance.create_surface(window.clone())?;
         let (mut renderer, adapter) = Renderer::new(&instance, Some(&surface))?;
+        renderer.set_anti_aliasing(self.anti_aliasing);
+        renderer.set_render_scale(self.render_scale);
         log::info!("GPU: {}", adapter.get_info().name);
         let presenter = Presenter::new(surface, &adapter, &renderer)?;
         // Restore the last completed frame into the new device after suspension.
         let frame = self
-            .backend
-            .frame
+            .suspended_frame
             .as_ref()
-            .map(|frame| -> Result<Arc<GpuFrame>> {
-                Ok(Arc::new(renderer.preview_image(&frame.read()?)?))
-            })
+            .map(|image| renderer.preview_image(image))
             .transpose()?;
+        self.suspended_frame = None;
+        self.backend.frame = frame.clone();
         self.graphics = Some(Graphics {
             presenter,
             frame,
@@ -119,10 +139,18 @@ impl Player {
             self.backend.display.render_mode == 1,
         )
     }
-    fn render_game(&mut self) -> Result<Arc<GpuFrame>> {
+    fn render_game(&mut self) -> Result<GpuFrame> {
         let graphics = self.graphics.as_mut().ok_or("no graphics device")?;
         let mut font = self.backend.font.borrow_mut();
-        let frame = with_gpu_target(
+        let logical = self.startup.screen_size();
+        let viewport =
+            CoreViewport::new(logical, graphics.window.dimensions(), self.backend.mode())
+                .ok()
+                .map(|view| [view.width, view.height]);
+        graphics.renderer.set_viewport_size(viewport);
+        let render_size = graphics.renderer.resolved_render_size(logical);
+        font.set_raster_scale(RenderScale::font_scale(logical, render_size));
+        with_gpu_target(
             &self.startup,
             Some(&mut *font),
             self.backend.display.render_mode == 1,
@@ -134,10 +162,9 @@ impl Player {
                 } => graphics.renderer.render_image(image, size, render_mode),
                 GpuTarget::Scene(frame) => graphics.renderer.render(&frame),
             },
-        )?;
-        Ok(Arc::new(frame))
+        )
     }
-    fn redraw(&mut self) -> Result<()> {
+    fn redraw(&mut self, force: bool) -> Result<()> {
         if self.graphics.is_none() {
             return Ok(());
         }
@@ -159,13 +186,20 @@ impl Player {
                 &graphics.renderer,
             )?;
         }
-        if graphics.presenter.present(
+        let size = graphics.window.dimensions();
+        let mode = self.backend.mode();
+        let filter = self
+            .scale_filter
+            .unwrap_or_else(|| (self.backend.display.render_mode == 1).into());
+        if force || self.startup.capture_due() {
+            graphics.presenter.invalidate();
+        }
+        if graphics.presenter.present_if_changed(
             &graphics.renderer,
             frame,
-            graphics.window.dimensions(),
-            self.backend.mode(),
-            self.scale_filter
-                .unwrap_or_else(|| (self.backend.display.render_mode == 1).into()),
+            size,
+            mode,
+            filter,
             false,
         )? {
             self.backend.frame = Some(frame.clone());
@@ -191,11 +225,18 @@ impl Player {
                 return Ok(());
             }
         }
-        match self.driver.run_slice(
+        let display = self.backend.display;
+        let outcome = self.driver.run_slice(
             &mut self.startup,
             &mut FrameBudget::time(Duration::from_millis(8)),
             |runtime| runtime.tick(&mut self.backend),
-        )? {
+        )?;
+        if display != self.backend.display
+            && let Some(graphics) = &mut self.graphics
+        {
+            graphics.presenter.invalidate();
+        }
+        match outcome {
             FrameOutcome::Stopped(RuntimeEvent::Quit) => {
                 self.exit = true;
                 return Ok(());
@@ -217,7 +258,7 @@ impl Player {
                 self.last_frame = now;
                 self.driver.finish_frame(&mut self.startup, delta)?;
                 self.draw_ready = true;
-                self.redraw()?;
+                self.redraw(false)?;
                 if self.startup.capture_due() {
                     let captured = match self.graphics.as_ref().and_then(|g| g.frame.as_ref()) {
                         Some(frame) => frame.read()?,
@@ -269,13 +310,16 @@ impl Player {
                 self.sync_input();
             }
             MainEvent::WindowResized { .. } | MainEvent::ContentRectChanged { .. } => {
+                if let Some(graphics) = &mut self.graphics {
+                    graphics.presenter.invalidate();
+                }
                 self.touch.cancel(self.startup.input_mut());
             }
             MainEvent::InputAvailable => {
                 let mut events = app.input_events_iter()?;
                 while events.next(|event| self.input_event(event)) {}
             }
-            MainEvent::RedrawNeeded { .. } => self.redraw()?,
+            MainEvent::RedrawNeeded { .. } => self.redraw(true)?,
             MainEvent::Destroy => {
                 self.persist()?;
                 self.release_surface();
@@ -353,6 +397,8 @@ pub(super) fn run(app: AndroidApp) -> Result<()> {
     )?;
     let face = config.next().ok_or("no font collection index")?.parse()?;
     let scale_filter = config.next().filter(|s| !s.is_empty());
+    let anti_aliasing = config.next().filter(|s| !s.is_empty());
+    let render_scale = config.next().filter(|s| !s.is_empty());
     let fs = Arc::new(AndroidHostFs);
     let bootstrap = GameBootstrap::load(fs, &root, None, EncodingPolicy::AutoDefaultShiftJis)?;
     let record = bootstrap
@@ -381,6 +427,8 @@ pub(super) fn run(app: AndroidApp) -> Result<()> {
         },
     )?;
     let scale_filter = startup.scale_filter_override(scale_filter)?;
+    let anti_aliasing = startup.anti_aliasing_override(anti_aliasing)?;
+    let render_scale = startup.render_scale_override(render_scale)?;
     let audio = NativeAudio::new(&root)?;
     let audio_control = audio.host_control();
     audio_control.set_active(false);
@@ -399,9 +447,12 @@ pub(super) fn run(app: AndroidApp) -> Result<()> {
     let mut player = Player {
         audio_control,
         graphics: None,
+        suspended_frame: None,
         startup,
         backend,
         scale_filter,
+        anti_aliasing,
+        render_scale,
         touch: TouchInput::default(),
         bindings,
         resumed: false,
